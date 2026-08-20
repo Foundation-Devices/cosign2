@@ -35,6 +35,9 @@ pub enum Command {
         /// Path to PEM-encoded secret key.
         #[clap(long)]
         secret: Option<PathBuf>,
+        /// Read the PEM-encoded secret key from stdin, so it never has to exist as a file.
+        #[clap(long)]
+        secret_stdin: bool,
         /// Path to config file.
         #[clap(long, short)]
         config: Option<PathBuf>,

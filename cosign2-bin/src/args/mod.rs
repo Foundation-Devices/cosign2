@@ -1,4 +1,4 @@
-use {clap::Parser, sec1::der::Decode, std::path::PathBuf};
+use {clap::Parser, sec1::der::Decode, std::io::Read, std::path::PathBuf};
 
 mod cli;
 mod config;
@@ -53,6 +53,7 @@ where
         cli::Command::Sign {
             pubkey,
             secret,
+            secret_stdin,
             config,
             input,
             in_place,
@@ -90,11 +91,15 @@ where
                 (Some(pubkey), None) => Some(pubkey),
                 (Some(_), Some(_)) => return Err(Error::PubkeyInConfigAndCli),
             };
-            let secret = match (secret, config_secret_path) {
-                (None, None) => return Err(Error::SecretMissing),
-                (None, Some(secret_path)) => secret_path,
-                (Some(secret), None) => secret,
-                (Some(_), Some(_)) => return Err(Error::SecretInConfigAndCli),
+            // --secret-stdin overrides a secret path in the config file, so a caller holding the
+            // key in memory can sign against a config written when the key still lived on disk.
+            let secret_path = match (secret_stdin, secret, config_secret_path) {
+                (true, Some(_), _) => return Err(Error::SecretStdinAndPath),
+                (true, None, _) => None,
+                (false, None, None) => None,
+                (false, None, Some(secret_path)) => Some(secret_path),
+                (false, Some(secret), None) => Some(secret),
+                (false, Some(_), Some(_)) => return Err(Error::SecretInConfigAndCli),
             };
             let known_pubkeys = match (known_pubkeys, config_known_pubkeys) {
                 (None, None) => Vec::new(),
@@ -118,7 +123,17 @@ where
                     .map_err(Error::InvalidPubkey)
                 })
                 .transpose()?;
-            let pem = std::fs::read(secret).map_err(Error::ReadPemFile)?;
+            let pem = match secret_path {
+                Some(path) => std::fs::read(path).map_err(Error::ReadPemFile)?,
+                None if secret_stdin => {
+                    let mut pem = Vec::new();
+                    std::io::stdin()
+                        .read_to_end(&mut pem)
+                        .map_err(Error::ReadPemFile)?;
+                    pem
+                }
+                None => return Err(Error::SecretMissing),
+            };
             let key = pem::parse(pem)?;
             if key.tag() != "EC PRIVATE KEY" {
                 return Err(Error::InvalidPemTag(key.tag().to_string()));
@@ -194,6 +209,7 @@ pub enum Error {
     SecretInConfigAndCli,
     SecretMissing,
     SecretPathNotAbsoluteInConfig(PathBuf),
+    SecretStdinAndPath,
 }
 
 impl From<pem::PemError> for Error {
@@ -256,6 +272,9 @@ impl std::fmt::Display for Error {
                     r#"config error: secret key path is not absolute: "{}""#,
                     path.to_str().unwrap_or("<invalid path>")
                 )
+            }
+            Error::SecretStdinAndPath => {
+                write!(f, "cannot specify both --secret-stdin and --secret")
             }
         }
     }

@@ -77,6 +77,8 @@ Options:
           The public key in hex, verified against the secret key to avoid accidental signing
       --secret <SECRET>
           Path to PEM-encoded secret key
+      --secret-stdin
+          Read the PEM-encoded secret key from stdin, so it never has to exist as a file
   -c, --config <CONFIG>
           Path to config file
   -i, --input <INPUT>
@@ -146,7 +148,8 @@ magic = "ABC1"
 ```
 
 All the fields are optional, and an unknown field is an error. Specifying the same argument
-in the CLI and in the config file results in an error.
+in the CLI and in the config file results in an error, except `--secret-stdin`, which overrides
+the config's `secret`.
 
 To use the config file, pass it to the sign command:
 
