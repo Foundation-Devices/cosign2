@@ -1,4 +1,4 @@
-use {clap::Parser, sec1::der::Decode, std::io::Read, std::path::PathBuf};
+use {clap::Parser, sec1::der::Decode, std::io::Read, std::path::PathBuf, zeroize::Zeroizing};
 
 mod cli;
 mod config;
@@ -124,9 +124,9 @@ where
                 })
                 .transpose()?;
             let pem = match secret_path {
-                Some(path) => std::fs::read(path).map_err(Error::ReadPemFile)?,
+                Some(path) => Zeroizing::new(std::fs::read(path).map_err(Error::ReadPemFile)?),
                 None if secret_stdin => {
-                    let mut pem = Vec::new();
+                    let mut pem = Zeroizing::new(Vec::new());
                     std::io::stdin()
                         .read_to_end(&mut pem)
                         .map_err(Error::ReadPemFile)?;
@@ -134,11 +134,12 @@ where
                 }
                 None => return Err(Error::SecretMissing),
             };
-            let key = pem::parse(pem)?;
+            let key = pem::parse(&pem)?;
             if key.tag() != "EC PRIVATE KEY" {
                 return Err(Error::InvalidPemTag(key.tag().to_string()));
             }
-            let secret = sec1::EcPrivateKey::from_der(key.contents())
+            let der = Zeroizing::new(key.into_contents());
+            let secret = sec1::EcPrivateKey::from_der(&der)
                 .map_err(Error::ParseDerContent)?
                 .private_key;
             let secret =
