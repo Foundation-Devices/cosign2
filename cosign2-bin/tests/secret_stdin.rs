@@ -20,7 +20,13 @@ fn cosign2(args: &[&str], stdin: &[u8]) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    // cosign2 rejects bad arguments before it reads stdin, so the write can lose the race with
+    // the child's exit; a broken pipe here would hide the error message the test asserts on.
+    match child.stdin.take().unwrap().write_all(stdin) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("failed to write the key to cosign2: {error}"),
+    }
     child.wait_with_output().unwrap()
 }
 
