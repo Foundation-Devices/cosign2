@@ -6,6 +6,37 @@ use {
 
 mod input;
 
+/// --version goes to stdout and succeeds.
+#[test]
+fn version() {
+    let output = test(["--version"]);
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert_eq!(
+        output.stdout,
+        format!("cosign2-bin {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(output.stderr.is_empty());
+}
+
+/// --help goes to stdout and succeeds, for the program and for a subcommand.
+#[test]
+fn help() {
+    for output in [test(["--help"]), test(["sign", "--help"])] {
+        assert_eq!(output.exit_code, ExitCode(0));
+        assert!(output.stdout.contains("Usage:"));
+        assert!(output.stderr.is_empty());
+    }
+}
+
+/// With no subcommand, clap prints the help as a usage error.
+#[test]
+fn no_subcommand() {
+    let output = test([]);
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.contains("Usage:"));
+}
+
 /// Try to dump header contents of a file with no header.
 #[test]
 fn dump_no_header() {

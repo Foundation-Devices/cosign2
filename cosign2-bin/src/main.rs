@@ -23,13 +23,19 @@ fn main() -> std::process::ExitCode {
     .into()
 }
 
-fn main_args<I, T>(args: I, stdout: impl Write, mut stderr: impl Write) -> ExitCode
+fn main_args<I, T>(args: I, mut stdout: impl Write, mut stderr: impl Write) -> ExitCode
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    match run(args, stdout) {
+    match run(args, &mut stdout) {
         Ok(()) => ExitCode(0),
+        // Clap returns --help and --version as errors, but they succeeded. Like clap's own
+        // `Error::exit`, print them to stdout and exit with 0.
+        Err(Error::Args(args::Error::Cli(e))) if !e.use_stderr() => {
+            write!(stdout, "{}", e.render().ansi()).expect("write to stdout");
+            ExitCode(0)
+        }
         Err(Error::Args(e @ args::Error::Cli(_))) => {
             // Clap already does the "error: {}" formatting.
             writeln!(stderr, "{e}").expect("write error to stderr");
