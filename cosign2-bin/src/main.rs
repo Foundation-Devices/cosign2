@@ -1,6 +1,7 @@
 use {
     colored::Colorize,
     cosign2::VerificationResult,
+    pqcrypto_traits::sign::{DetachedSignature, PublicKey, SecretKey},
     sha2::Digest,
     std::{
         ffi::OsString,
@@ -48,6 +49,23 @@ where
     }
 }
 
+fn write_compact(
+    stdout: &mut impl Write,
+    title: &str,
+    data: &[u8],
+    keep: usize,
+) -> Result<(), Error> {
+    writeln!(
+        stdout,
+        "{:12} {}...(total {} bytes)...{}",
+        title.bold(),
+        hex::encode(&data[..keep]),
+        data.len(),
+        hex::encode(&data[data.len() - keep..])
+    )
+    .map_err(Error::Stdout)
+}
+
 fn run<I, T>(args: I, mut stdout: impl Write) -> Result<(), Error>
 where
     I: IntoIterator<Item = T>,
@@ -76,35 +94,37 @@ where
                 &Sha256,
                 &Secp256k1Verify::default(),
                 header_size,
+                &[],
+                &MldsaVerifier::default(),
             )? {
                 Some(header) => {
                     let magic = display_magic(header.magic());
                     let timestamp = chrono::DateTime::from_timestamp(header.timestamp().into(), 0)
                         .expect("valid timestamp");
-                    writeln!(&mut stdout, "{:10} {magic}", "magic".bold())
+                    writeln!(&mut stdout, "{:12} {magic}", "magic".bold())
                         .map_err(Error::Stdout)?;
                     writeln!(
                         &mut stdout,
-                        "{:10} {timestamp} ({})",
+                        "{:12} {timestamp} ({})",
                         "timestamp".bold(),
                         header.timestamp(),
                     )
                     .map_err(Error::Stdout)?;
-                    writeln!(&mut stdout, "{:10} {}", "date".bold(), header.date())
+                    writeln!(&mut stdout, "{:12} {}", "date".bold(), header.date())
                         .map_err(Error::Stdout)?;
-                    writeln!(&mut stdout, "{:10} {}", "version".bold(), header.version())
+                    writeln!(&mut stdout, "{:12} {}", "version".bold(), header.version())
                         .map_err(Error::Stdout)?;
                     let human_size = humansize::format_size(header.bin_size(), humansize::BINARY);
                     writeln!(
                         &mut stdout,
-                        "{:10} {human_size} ({})",
+                        "{:12} {human_size} ({})",
                         "size".bold(),
                         header.bin_size(),
                     )
                     .map_err(Error::Stdout)?;
                     writeln!(
                         &mut stdout,
-                        "{:10} {}",
+                        "{:12} {}",
                         "pubkey1".bold(),
                         hex::encode(header.pubkey1()),
                     )
@@ -112,7 +132,7 @@ where
                     let signature1 = header.signature1();
                     writeln!(
                         &mut stdout,
-                        "{:10} {}",
+                        "{:12} {}",
                         "signature1".bold(),
                         hex::encode(&signature1[..32]),
                     )
@@ -120,13 +140,13 @@ where
                     writeln!(
                         &mut stdout,
                         "{} {}",
-                        " ".repeat(10),
+                        " ".repeat(12),
                         hex::encode(&signature1[32..]),
                     )
                     .map_err(Error::Stdout)?;
                     writeln!(
                         &mut stdout,
-                        "{:10} {}",
+                        "{:12} {}",
                         "pubkey2".bold(),
                         hex::encode(header.pubkey2()),
                     )
@@ -134,7 +154,7 @@ where
                     let signature2 = header.signature2();
                     writeln!(
                         &mut stdout,
-                        "{:10} {}",
+                        "{:12} {}",
                         "signature2".bold(),
                         hex::encode(&signature2[..32]),
                     )
@@ -142,10 +162,45 @@ where
                     writeln!(
                         &mut stdout,
                         "{} {}",
-                        " ".repeat(10),
+                        " ".repeat(12),
                         hex::encode(&signature2[32..]),
                     )
                     .map_err(Error::Stdout)?;
+                    writeln!(
+                        &mut stdout,
+                        "{:12} {}",
+                        "ext_sig_type".bold(),
+                        header.ext_sig_type()?,
+                    )
+                    .map_err(Error::Stdout)?;
+                    match header.trailer() {
+                        cosign2::Trailer::MlDsa65(mldsa_trailer) => {
+                            writeln!(
+                                &mut stdout,
+                                "{:12} ML-DSA65 extended signatures",
+                                "trailer".bold()
+                            )
+                            .map_err(Error::Stdout)?;
+                            write_compact(&mut stdout, "ext_pub1", &mldsa_trailer.ext_pubkey1, 12)?;
+                            write_compact(
+                                &mut stdout,
+                                "ext_sig1",
+                                &mldsa_trailer.ext_signature1,
+                                12,
+                            )?;
+                            write_compact(&mut stdout, "ext_pub2", &mldsa_trailer.ext_pubkey2, 12)?;
+                            write_compact(
+                                &mut stdout,
+                                "ext_sig2",
+                                &mldsa_trailer.ext_signature2,
+                                12,
+                            )?;
+                        }
+                        cosign2::Trailer::None => {
+                            writeln!(&mut stdout, "{:12} No extended signature", "trailer".bold())
+                                .map_err(Error::Stdout)?;
+                        }
+                    }
                 }
                 None => {
                     writeln!(&mut stdout, "{}", "no header found".bold()).map_err(Error::Stdout)?
@@ -162,6 +217,10 @@ where
             known_pubkeys,
             developer,
             header_size,
+            ext_pubkey,
+            ext_secret,
+            ext_known_pubkeys,
+            ext_sig_type,
         } => {
             // Check that user is not accidentally signing with the wrong key.
             let pubkey = secret.public_key(&secp256k1::Secp256k1::new());
@@ -222,13 +281,15 @@ where
             }
             let magic = magic.or(existing_magic);
 
-            let (header, binary) = match cosign2::Header::parse(
+            let (mut header, binary) = match cosign2::Header::parse(
                 &input_buf,
                 magic.as_slice(),
                 known_pubkeys.as_slice(),
                 &Sha256,
                 &Secp256k1Verify::default(),
                 header_size,
+                &ext_known_pubkeys,
+                &MldsaVerifier::default(),
             )? {
                 // If a header is present, add a second signature.
                 Some(mut header) => {
@@ -242,27 +303,36 @@ where
                         _ => {}
                     }
                     header.add_second_signature(&Secp256k1Sign::new(secret))?;
-                    (header, &input_buf[header_size..])
+                    let bin_size = header.bin_size() as usize;
+                    (header, &input_buf[header_size..header_size + bin_size])
                 }
                 // If no header is present, create and sign a new header.
                 None => {
                     let header = cosign2::Header::sign_new(
-                        magic.ok_or(Error::MagicMissing)?,
-                        &version.ok_or(Error::VersionMissing)?.to_string(),
-                        chrono::Utc::now().timestamp().try_into().expect("not 2106"),
-                        if developer {
-                            cosign2::Signer::Developer
-                        } else {
-                            cosign2::Signer::Trusted
+                        cosign2::SignConfig {
+                            magic: magic.ok_or(Error::MagicMissing)?,
+                            version: &version.ok_or(Error::VersionMissing)?.to_string(),
+                            timestamp: chrono::Utc::now().timestamp().try_into().expect("not 2106"),
+                            signer: if developer {
+                                cosign2::Signer::Developer
+                            } else {
+                                cosign2::Signer::Trusted
+                            },
+                            binary: &input_buf,
+                            header_size,
+                            ext_sig_type: ext_sig_type as u8,
                         },
-                        &input_buf,
                         &Sha256,
                         &Secp256k1Sign::new(secret),
-                        header_size,
                     )?;
                     (header, input_buf.as_slice())
                 }
             };
+
+            if let Some(ext_secret) = ext_secret {
+                let ext_pubkey = ext_pubkey.expect("checked when parsing the arguments");
+                header.add_extended_signature(&Mldsa65Sign::new(&ext_secret, &ext_pubkey)?)?;
+            }
 
             // Write the signed header and binary to output file.
             let mut header_buf = vec![0; header_size];
@@ -275,6 +345,16 @@ where
                 .file()
                 .write_all(binary)
                 .map_err(Error::WriteOutputFile)?;
+
+            // Write extended signature trailer if present
+            if header.trailer().size() > 0 {
+                let mut trailer_buf = vec![0; header.trailer().size()];
+                header.trailer().serialize(&mut trailer_buf)?;
+                output
+                    .file()
+                    .write_all(&trailer_buf)
+                    .map_err(Error::WriteOutputFile)?;
+            }
 
             // When working in-place, the output is actually first written to a temporary
             // file. To achieve the effect of in-place editing, the temporary
@@ -302,6 +382,8 @@ where
                 &Sha256,
                 &Secp256k1Verify::default(),
                 header_size,
+                &ext_known_pubkeys,
+                &MldsaVerifier::default(),
             )
             .map_err(Error::ParseOutputFile)?
             .ok_or(Error::ParseOutputFileNoHeader)?;
@@ -384,6 +466,84 @@ impl cosign2::Secp256k1Verify for Secp256k1Verify {
         } else {
             VerificationResult::Invalid
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MldsaVerifier {}
+
+impl cosign2::Mldsa65Verify for MldsaVerifier {
+    fn verify_mldsa65(
+        &self,
+        msg: [u8; 32],
+        signature: [u8; cosign2::MLDSA65_SIGNATURE_BYTES],
+        pubkey: [u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES],
+    ) -> cosign2::VerificationResult {
+        let pk = match pqcrypto_mldsa::mldsa65::PublicKey::from_bytes(&pubkey) {
+            Ok(pk) => pk,
+            Err(_) => return cosign2::VerificationResult::Invalid,
+        };
+        let sig = match pqcrypto_mldsa::mldsa65::DetachedSignature::from_bytes(&signature) {
+            Ok(sig) => sig,
+            Err(_) => return cosign2::VerificationResult::Invalid,
+        };
+        match pqcrypto_mldsa::mldsa65::verify_detached_signature(&sig, &msg, &pk) {
+            Ok(()) => cosign2::VerificationResult::Valid,
+            Err(_) => cosign2::VerificationResult::Invalid,
+        }
+    }
+}
+
+struct Mldsa65Sign {
+    secret_key: pqcrypto_mldsa::mldsa65::SecretKey,
+    public_key_bytes: [u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES],
+}
+
+impl Mldsa65Sign {
+    fn new(secret: &[u8], pubkey: &[u8]) -> Result<Self, Error> {
+        if secret.len() != cosign2::MLDSA65_SECRET_KEY_BYTES {
+            return Err(Error::InvalidExtSecretKey(format!(
+                "Invalid secret key length: {} != {}",
+                secret.len(),
+                cosign2::MLDSA65_SECRET_KEY_BYTES
+            )));
+        }
+        if pubkey.len() != cosign2::MLDSA65_PUBLIC_KEY_BYTES {
+            return Err(Error::InvalidExtPublicKey(format!(
+                "Invalid public key length: {} != {}",
+                pubkey.len(),
+                cosign2::MLDSA65_PUBLIC_KEY_BYTES
+            )));
+        }
+        let secret_key = match pqcrypto_mldsa::mldsa65::SecretKey::from_bytes(secret) {
+            Ok(sk) => sk,
+            Err(e) => {
+                return Err(Error::InvalidExtSecretKey(format!(
+                    "Failed to parse secret key: {:?}",
+                    e
+                )));
+            }
+        };
+        let mut public_key_bytes = [0u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES];
+        public_key_bytes.copy_from_slice(pubkey);
+        Ok(Self {
+            secret_key,
+            public_key_bytes,
+        })
+    }
+}
+
+impl cosign2::Mldsa65Sign for Mldsa65Sign {
+    fn sign_mldsa65(&self, msg: [u8; 32]) -> [u8; cosign2::MLDSA65_SIGNATURE_BYTES] {
+        let sig = pqcrypto_mldsa::mldsa65::detached_sign(&msg, &self.secret_key);
+        let bytes = sig.as_bytes();
+        let mut array = [0u8; cosign2::MLDSA65_SIGNATURE_BYTES];
+        array.copy_from_slice(bytes);
+        array
+    }
+
+    fn pubkey(&self) -> [u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES] {
+        self.public_key_bytes
     }
 }
 
@@ -475,6 +635,8 @@ enum Error {
     },
     VersionMissing,
     WriteOutputFile(std::io::Error),
+    InvalidExtSecretKey(String),
+    InvalidExtPublicKey(String),
 }
 
 impl From<args::Error> for Error {
@@ -545,6 +707,8 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::WriteOutputFile(e) => write!(f, "failed to write to output file: {e}"),
+            Error::InvalidExtSecretKey(e) => write!(f, "invalid extended secret key: {e}"),
+            Error::InvalidExtPublicKey(e) => write!(f, "invalid extended public key: {e}"),
         }
     }
 }

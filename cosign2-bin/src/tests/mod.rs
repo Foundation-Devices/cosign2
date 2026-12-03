@@ -82,9 +82,12 @@ fn dump_valid_header_one_signature() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -123,6 +126,10 @@ fn dump_valid_header_one_signature() {
     assert!(output
         .stdout
         .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    // Prints extended signature type
+    assert!(output.stdout.contains("none"));
+    // Prints trailer
+    assert!(output.stdout.contains("No extended signature"));
 
     assert!(output.stderr.is_empty());
 }
@@ -138,9 +145,12 @@ fn dump_valid_header_two_signatures() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -177,6 +187,136 @@ fn dump_valid_header_two_signatures() {
     // Prints second signature in hex.
     assert!(output.stdout.contains(sig2_half_1));
     assert!(output.stdout.contains(sig2_half_2));
+    // Prints extended signature type
+    assert!(output.stdout.contains("none"));
+    // Prints trailer
+    assert!(output.stdout.contains("No extended signature"));
+
+    assert!(output.stderr.is_empty());
+}
+
+/// Dump header contents of a valid file with a header containing one signature and one extended signature.
+#[test]
+fn dump_valid_header_one_signature_one_extended() {
+    let (file, sig1, _) = input::Params {
+        magic: true,
+        timestamp: 1712660771,
+        date: b"Apr 09 2024".to_vec(),
+        version: b"0.0.77".to_vec(),
+        signature1: true,
+        signature2: false,
+        ext_sig_type: 1,
+        reserved: Default::default(),
+        binary: b"Hello, world!".to_vec(),
+        bin_size: 13,
+        ext_signature1: true,
+        ext_signature2: false,
+    }
+    .input()
+    .create_file();
+    let (sig1_half_1, sig1_half_2) = sig1.split_at(sig1.len() / 2);
+    let output = test([
+        "dump",
+        "-i",
+        file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+    assert_eq!(output.exit_code, ExitCode(0));
+
+    // Prints magic value.
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    // Prints human-readable timestamp in UTC.
+    assert!(output.stdout.contains("2024-04-09 11:06:11 UTC"));
+    // Prints timestamp as number of seconds since UNIX epoch.
+    assert!(output.stdout.contains("1712660771"));
+    // Prints human readable date as it is in the header.
+    assert!(output.stdout.contains("Apr 09 2024"));
+    // Prints version.
+    assert!(output.stdout.contains("0.0.77"));
+    // Prints binary size.
+    assert!(output.stdout.contains("13 B (13)"));
+    // Prints first pubkey in hex.
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    // Prints first signature in hex.
+    assert!(output.stdout.contains(sig1_half_1));
+    assert!(output.stdout.contains(sig1_half_2));
+    // Prints second pubkey in hex (all zeros).
+    assert!(output
+        .stdout
+        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    // Prints second signature in hex (all zeros).
+    assert!(output
+        .stdout
+        .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    // Prints extended signature type
+    assert!(output.stdout.contains("ml-dsa-65"));
+    // Prints trailer
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    // Prints first extended pubkey in hex.
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+
+    assert!(output.stderr.is_empty());
+}
+
+/// Dump header contents of a valid file with a header containing both signatures and both extended signatures.
+#[test]
+fn dump_valid_header_two_signatures_two_extended() {
+    let (file, sig1, sig2) = input::Params {
+        magic: true,
+        timestamp: 1712660771,
+        date: b"Apr 09 2024".to_vec(),
+        version: b"0.0.77".to_vec(),
+        signature1: true,
+        signature2: true,
+        ext_sig_type: 1,
+        reserved: Default::default(),
+        binary: b"Hello, world!".to_vec(),
+        bin_size: 13,
+        ext_signature1: true,
+        ext_signature2: true,
+    }
+    .input()
+    .create_file();
+    let (sig1_half_1, sig1_half_2) = sig1.split_at(sig1.len() / 2);
+    let (sig2_half_1, sig2_half_2) = sig2.split_at(sig2.len() / 2);
+    let output = test([
+        "dump",
+        "-i",
+        file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+    assert_eq!(output.exit_code, ExitCode(0));
+
+    // Prints magic value.
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    // Prints human-readable timestamp in UTC.
+    assert!(output.stdout.contains("2024-04-09 11:06:11 UTC"));
+    // Prints timestamp as number of seconds since UNIX epoch.
+    assert!(output.stdout.contains("1712660771"));
+    // Prints human readable date as it is in the header.
+    assert!(output.stdout.contains("Apr 09 2024"));
+    // Prints version.
+    assert!(output.stdout.contains("0.0.77"));
+    // Prints binary size.
+    assert!(output.stdout.contains("13 B (13)"));
+    // Prints first pubkey in hex.
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    // Prints first signature in hex.
+    assert!(output.stdout.contains(sig1_half_1));
+    assert!(output.stdout.contains(sig1_half_2));
+    // Prints second pubkey in hex.
+    assert!(output.stdout.contains(sig2_half_1));
+    assert!(output.stdout.contains(sig2_half_2));
+    // Prints extended signature type
+    assert!(output.stdout.contains("ml-dsa-65"));
+    // Prints trailer
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    // Prints first extended pubkey in hex.
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    // Prints second extended pubkey in hex.
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
 
     assert!(output.stderr.is_empty());
 }
@@ -193,9 +333,12 @@ fn dump_invalid_magic() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -227,10 +370,10 @@ fn dump_invalid_changed_fields() {
             input.version[2] = 0xCC;
         },
         |input: &mut Input| {
-            input.bin_size[1] = 0xDD;
+            input.reserved[22] = 0xEE;
         },
         |input: &mut Input| {
-            input.reserved[22] = 0xEE;
+            input.ext_sig_type = 0;
         },
         |input: &mut Input| {
             input.binary[5] = 0xFF;
@@ -246,9 +389,13 @@ fn dump_invalid_changed_fields() {
             signature1: true,
             // Test some cases with two signatures.
             signature2: i % 2 == 0,
+            ext_sig_type: 1,
             reserved: Default::default(),
             binary: b"Hello, world!".to_vec(),
             bin_size: 13,
+            ext_signature1: true,
+            // Test some cases with two signatures.
+            ext_signature2: i % 2 == 0,
         }
         .input()
         .update(case)
@@ -266,6 +413,40 @@ fn dump_invalid_changed_fields() {
     }
 }
 
+/// Dump header with the bin_size changed.
+#[test]
+fn dump_invalid_header_invalid_bin_size() {
+    let (file, _, _) = input::Params {
+        magic: true,
+        timestamp: 1712660771,
+        date: b"Apr 09 2024".to_vec(),
+        version: b"0.0.77".to_vec(),
+        signature1: true,
+        signature2: true,
+        ext_sig_type: 0,
+        reserved: Default::default(),
+        binary: b"Hello, world!".to_vec(),
+        bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
+    }
+    .input()
+    .update(|input| {
+        input.bin_size[1] = 0xDD;
+    })
+    .create_file();
+    let output = test([
+        "dump",
+        "-i",
+        file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.contains("invalid binary size"));
+}
+
 /// Dump header with the first pubkey changed.
 #[test]
 fn dump_invalid_header_invalid_pubkey1() {
@@ -276,9 +457,12 @@ fn dump_invalid_header_invalid_pubkey1() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .update(|input| {
@@ -307,9 +491,12 @@ fn dump_invalid_header_invalid_pubkey2() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .update(|input| {
@@ -338,9 +525,12 @@ fn dump_invalid_header_invalid_signature1() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .update(|input| {
@@ -369,9 +559,12 @@ fn dump_invalid_header_invalid_signature2() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .update(|input| {
@@ -397,10 +590,13 @@ fn sign_with_trusted_keys() {
     let input_file = create_file(b"Hello, world!");
     let output_file = tempfile::NamedTempFile::new().unwrap();
     let secret_pem = create_file(input::SECRET_1_PEM);
+    let ext_secret_pem = create_file(input::EXT_SECRET_1_PEM);
     let output = test([
         "sign",
         "--secret",
         secret_pem.path().to_str().unwrap(),
+        "--ext-secret",
+        ext_secret_pem.path().to_str().unwrap(),
         "-i",
         input_file.path().to_str().unwrap(),
         "--header-size",
@@ -433,16 +629,126 @@ fn sign_with_trusted_keys() {
     assert!(output
         .stdout
         .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("none"));
+    assert!(output.stdout.contains("No extended signature"));
     assert!(output.stderr.is_empty());
 
-    // Sign the image with the second key. The magic is read from the existing
-    // header.
+    // Sign the image with the second key.
     let secret_pem = create_file(input::SECRET_2_PEM);
     let final_output_file = tempfile::NamedTempFile::new().unwrap();
     let output = test([
         "sign",
         "--secret",
         secret_pem.path().to_str().unwrap(),
+        "-i",
+        output_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+        "--magic",
+        "TST1",
+        "-o",
+        final_output_file.path().to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    let output = test([
+        "dump",
+        "-i",
+        final_output_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    assert!(output.stdout.contains("1.2.4-alpha1"));
+    assert!(output.stdout.contains("13 B (13)"));
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output.stdout.contains(input::PUBKEY_2_HEX));
+    assert!(!output
+        .stdout
+        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(!output
+        .stdout
+        .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("none"));
+    assert!(output.stdout.contains("No extended signature"));
+    assert!(output.stderr.is_empty());
+}
+
+/// Sign an image with two trusted keys (i.e. not developer keys).
+#[test]
+fn sign_with_trusted_keys_and_extended() {
+    // Sign the image with the first key.
+    let input_file = create_file(b"Hello, world!");
+    let output_file = tempfile::NamedTempFile::new().unwrap();
+    let secret_pem = create_file(input::SECRET_1_PEM);
+    let ext_secret_pem = create_file(input::EXT_SECRET_1_PEM);
+    let output = test([
+        "sign",
+        "--secret",
+        secret_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_1_HEX,
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_pem.path().to_str().unwrap(),
+        "-i",
+        input_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+        "--binary-version",
+        "1.2.4-alpha1",
+        "--magic",
+        "TST1",
+        "-o",
+        output_file.path().to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    let output = test([
+        "dump",
+        "-i",
+        output_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    assert!(output.stdout.contains("1.2.4-alpha1"));
+    assert!(output.stdout.contains("13 B (13)"));
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output
+        .stdout
+        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("ml-dsa-65"));
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    assert!(output.stderr.is_empty());
+
+    // Sign the image with the second key. The magic is read from the existing
+    // header.
+    let secret_pem = create_file(input::SECRET_2_PEM);
+    let ext_secret_pem = create_file(input::EXT_SECRET_2_PEM);
+    let final_output_file = tempfile::NamedTempFile::new().unwrap();
+    let output = test([
+        "sign",
+        "--secret",
+        secret_pem.path().to_str().unwrap(),
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_2_HEX,
         "-i",
         output_file.path().to_str().unwrap(),
         "--header-size",
@@ -475,6 +781,10 @@ fn sign_with_trusted_keys() {
     assert!(!output
         .stdout
         .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("ml-dsa-65"));
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
     assert!(output.stderr.is_empty());
 }
 
@@ -488,26 +798,37 @@ fn sign_with_trusted_key_from_config() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
     let output_file = tempfile::NamedTempFile::new().unwrap();
     let secret_pem = create_file(input::SECRET_2_PEM);
+    let ext_secret_pem = create_file(input::EXT_SECRET_2_PEM);
     let config_file = create_file(
         format!(
             r#"
             pubkey = "{}"
             secret = "{}"
             known_pubkeys = ["{}", "{}"]
+            ext_pubkey = "{}"
+            ext_secret = "{}"
+            ext_known_pubkeys = ["{}", "{}"]
             magic = "TST1"
             "#,
             input::PUBKEY_2_HEX,
             secret_pem.path().to_str().unwrap(),
             input::PUBKEY_1_HEX,
             input::PUBKEY_2_HEX,
+            input::EXT_PUBKEY_2_HEX,
+            ext_secret_pem.path().to_str().unwrap(),
+            input::EXT_PUBKEY_1_HEX,
+            input::EXT_PUBKEY_2_HEX,
         )
         .as_bytes(),
     );
@@ -548,6 +869,98 @@ fn sign_with_trusted_key_from_config() {
     assert!(!output
         .stdout
         .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("none"));
+    assert!(output.stdout.contains("No extended signature"));
+    assert!(output.stderr.is_empty());
+}
+
+/// Sign an image with a trusted key loaded from config including extended.
+#[test]
+fn sign_with_trusted_key_from_config_include_extended() {
+    let (input_file, _, _) = input::Params {
+        magic: true,
+        timestamp: 1712660771,
+        date: b"Apr 09 2024".to_vec(),
+        version: b"0.0.77".to_vec(),
+        signature1: true,
+        signature2: false,
+        ext_sig_type: 1,
+        reserved: Default::default(),
+        binary: b"Hello, world!".to_vec(),
+        bin_size: 13,
+        ext_signature1: true,
+        ext_signature2: false,
+    }
+    .input()
+    .create_file();
+    let output_file = tempfile::NamedTempFile::new().unwrap();
+    let secret_pem = create_file(input::SECRET_2_PEM);
+    let ext_secret_pem = create_file(input::EXT_SECRET_2_PEM);
+    let config_file = create_file(
+        format!(
+            r#"
+            pubkey = "{}"
+            secret = "{}"
+            known_pubkeys = ["{}", "{}"]
+            magic = "TST1"
+            ext_pubkey = "{}"
+            ext_secret = "{}"
+            ext_known_pubkeys = ["{}", "{}"]
+            "#,
+            input::PUBKEY_2_HEX,
+            secret_pem.path().to_str().unwrap(),
+            input::PUBKEY_1_HEX,
+            input::PUBKEY_2_HEX,
+            input::EXT_PUBKEY_2_HEX,
+            ext_secret_pem.path().to_str().unwrap(),
+            input::EXT_PUBKEY_1_HEX,
+            input::EXT_PUBKEY_2_HEX,
+        )
+        .as_bytes(),
+    );
+
+    let output = test([
+        "sign",
+        "-i",
+        input_file.path().to_str().unwrap(),
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--header-size",
+        "1024",
+        "--config",
+        config_file.path().to_str().unwrap(),
+        "-o",
+        output_file.path().to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    let output = test([
+        "dump",
+        "-i",
+        output_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ]);
+
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    assert!(output.stdout.contains("0.0.77"));
+    assert!(output.stdout.contains("13 B (13)"));
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output.stdout.contains(input::PUBKEY_2_HEX));
+    assert!(!output
+        .stdout
+        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(!output
+        .stdout
+        .contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("ml-dsa-65"));
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
     assert!(output.stderr.is_empty());
 }
 
@@ -561,9 +974,12 @@ fn pubkey_in_config_and_cli() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -617,9 +1033,12 @@ fn secret_in_config_and_cli() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -673,9 +1092,12 @@ fn known_pubkeys_in_config_and_cli() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -732,9 +1154,12 @@ fn magic_in_config_and_cli() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -820,6 +1245,8 @@ fn sign_with_developer_key() {
     assert!(output
         .stdout
         .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("none"));
+    assert!(output.stdout.contains("No extended signature"));
     assert!(output.stderr.is_empty());
 }
 
@@ -864,6 +1291,8 @@ fn sign_with_developer_key_in_place() {
     assert!(output
         .stdout
         .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains("none"));
+    assert!(output.stdout.contains("No extended signature"));
     assert!(output.stderr.is_empty());
 }
 
@@ -912,9 +1341,12 @@ fn resign_with_developer_key() {
         version: b"0.0.77".to_vec(),
         signature1: false,
         signature2: true,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -988,9 +1420,12 @@ fn resign_with_trusted_key() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1028,9 +1463,12 @@ fn sign_header_contains_unknown_pubkey() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1070,9 +1508,12 @@ fn sign_header_with_unknown_pubkey() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1115,9 +1556,12 @@ fn sign_header_with_known_pubkeys() {
         version: b"0.0.77".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1156,9 +1600,12 @@ fn sign_header_invalid_version_utf8() {
         version: vec![0xFF; 5],
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1193,9 +1640,12 @@ fn sign_header_invalid_version_semver() {
         version: b"invalid".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1230,9 +1680,12 @@ fn sign_header_invalid_date_utf8() {
         version: b"0.0.7".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1267,9 +1720,12 @@ fn sign_header_invalid_binary_size() {
         version: b"0.0.7".to_vec(),
         signature1: true,
         signature2: false,
+        ext_sig_type: 0,
         reserved: Default::default(),
         binary: b"Hello, world!".to_vec(),
         bin_size: 53,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();
@@ -1351,8 +1807,11 @@ fn sign_header_with_other_magic() {
         signature1: true,
         signature2: false,
         reserved: Default::default(),
+        ext_sig_type: 0,
         binary: b"Hello, world!".to_vec(),
         bin_size: 13,
+        ext_signature1: false,
+        ext_signature2: false,
     }
     .input()
     .create_file();

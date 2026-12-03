@@ -36,6 +36,13 @@ pub struct Header {
     signature1: [u8; 64],
     pubkey2: [u8; 33],
     signature2: [u8; 64],
+    /// First byte of the reserved padding, so a header without extended signatures keeps the
+    /// digest it had before they existed.
+    ext_sig_type: u8,
+
+    /// Extended signature trailer (not present in the header).
+    #[cfg(feature = "extended-signatures")]
+    trailer: Trailer,
 
     /// Size of the header in bytes (not present in the header).
     size: usize,
@@ -85,6 +92,91 @@ pub trait Secp256k1Verify {
     ) -> VerificationResult;
 }
 
+#[cfg(feature = "extended-signatures")]
+pub const MLDSA65_SECRET_KEY_BYTES: usize = 4032;
+#[cfg(feature = "extended-signatures")]
+pub const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
+#[cfg(feature = "extended-signatures")]
+pub const MLDSA65_SIGNATURE_BYTES: usize = 3309;
+
+/// MLDSA-65 signing.
+#[cfg(feature = "extended-signatures")]
+pub trait Mldsa65Sign {
+    /// Sign a message with MLDSA-65.
+    fn sign_mldsa65(&self, msg: [u8; 32]) -> [u8; MLDSA65_SIGNATURE_BYTES];
+
+    /// Get the public key used for signing.
+    fn pubkey(&self) -> [u8; MLDSA65_PUBLIC_KEY_BYTES];
+}
+
+/// MLDSA-65 verification.
+#[cfg(feature = "extended-signatures")]
+pub trait Mldsa65Verify {
+    /// Verify an MLDSA-65 signature against the given public key.
+    fn verify_mldsa65(
+        &self,
+        msg: [u8; 32],
+        signature: [u8; MLDSA65_SIGNATURE_BYTES],
+        pubkey: [u8; MLDSA65_PUBLIC_KEY_BYTES],
+    ) -> VerificationResult;
+}
+
+/// Extended signature types.
+#[cfg(feature = "extended-signatures")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExtSigType {
+    None,
+    MlDsa65,
+}
+
+#[cfg(feature = "extended-signatures")]
+impl core::str::FromStr for ExtSigType {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "ml-dsa-65" => Ok(Self::MlDsa65),
+            _ => Err(Error::InvalidExtSigType),
+        }
+    }
+}
+
+#[cfg(feature = "extended-signatures")]
+impl TryFrom<u8> for ExtSigType {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::MlDsa65),
+            _ => Err(Error::InvalidExtSigType),
+        }
+    }
+}
+
+#[cfg(feature = "extended-signatures")]
+impl core::fmt::Display for ExtSigType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::MlDsa65 => write!(f, "ml-dsa-65"),
+        }
+    }
+}
+
+#[cfg(feature = "extended-signatures")]
+impl ExtSigType {
+    /// Get the total size of the extended signature in bytes.
+    pub fn trailer_size(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::MlDsa65 => Mldsa65Trailer::SIZE,
+        }
+    }
+}
+
 /// Verification result.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u32)]
@@ -93,6 +185,313 @@ pub enum VerificationResult {
     // attacks more difficult.
     Valid = 0xcafebabe,
     Invalid = 0xdeadbeef,
+}
+
+/// MLDSA-65 trailer containing public keys and signatures.
+#[cfg(feature = "extended-signatures")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mldsa65Trailer {
+    /// First MLDSA-65 public key.
+    pub ext_pubkey1: [u8; MLDSA65_PUBLIC_KEY_BYTES],
+    /// First MLDSA-65 signature.
+    pub ext_signature1: [u8; MLDSA65_SIGNATURE_BYTES],
+    /// Second MLDSA-65 public key.
+    pub ext_pubkey2: [u8; MLDSA65_PUBLIC_KEY_BYTES],
+    /// Second MLDSA-65 signature.
+    pub ext_signature2: [u8; MLDSA65_SIGNATURE_BYTES],
+}
+
+#[cfg(feature = "extended-signatures")]
+impl Default for Mldsa65Trailer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Comparing against a `[0; N]` literal stores that literal in rodata, kilobytes for ML-DSA slots.
+#[cfg(feature = "extended-signatures")]
+fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == 0)
+}
+
+#[cfg(feature = "extended-signatures")]
+impl Mldsa65Trailer {
+    pub const SIZE: usize = (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES) * 2;
+
+    /// Create a new MLDSA-65 trailer with all fields set to zero.
+    pub fn new() -> Self {
+        Self {
+            ext_pubkey1: [0; MLDSA65_PUBLIC_KEY_BYTES],
+            ext_signature1: [0; MLDSA65_SIGNATURE_BYTES],
+            ext_pubkey2: [0; MLDSA65_PUBLIC_KEY_BYTES],
+            ext_signature2: [0; MLDSA65_SIGNATURE_BYTES],
+        }
+    }
+
+    /// Add an extended signature to the trailer.
+    ///
+    /// This method adds a signature to the first available slot (pubkey1/signature1, then
+    /// pubkey2/signature2). If both slots are already filled, it returns an error.
+    ///
+    /// # Arguments
+    /// * `signer` - MLDSA-65 signer implementation
+    /// * `msg` - 32-byte message to sign
+    ///
+    /// # Returns
+    /// * `Ok(())` if signature was added successfully
+    /// * `Err(Error::ExtSigSlotsFull)` if both signature slots are already occupied
+    pub fn add_extended_signature(
+        &mut self,
+        signer: &impl Mldsa65Sign,
+        msg: [u8; 32],
+    ) -> Result<(), Error> {
+        // Check if first slot is available
+        if is_zero(&self.ext_pubkey1) && is_zero(&self.ext_signature1) {
+            self.ext_pubkey1 = signer.pubkey();
+            self.ext_signature1 = signer.sign_mldsa65(msg);
+            return Ok(());
+        }
+
+        // Check if second slot is available
+        if is_zero(&self.ext_pubkey2) && is_zero(&self.ext_signature2) {
+            self.ext_pubkey2 = signer.pubkey();
+            self.ext_signature2 = signer.sign_mldsa65(msg);
+            return Ok(());
+        }
+
+        // Both slots are occupied
+        Err(Error::ExtSigSlotsFull)
+    }
+
+    /// Serialize the trailer to a byte slice.
+    pub fn serialize(&self, buf: &mut [u8]) -> Result<(), Error> {
+        if buf.len() < Self::SIZE {
+            return Err(Error::SerializeBufferTooSmall);
+        }
+
+        let mut offset = 0;
+        buf[offset..offset + MLDSA65_PUBLIC_KEY_BYTES].copy_from_slice(&self.ext_pubkey1);
+        offset += MLDSA65_PUBLIC_KEY_BYTES;
+        buf[offset..offset + MLDSA65_SIGNATURE_BYTES].copy_from_slice(&self.ext_signature1);
+        offset += MLDSA65_SIGNATURE_BYTES;
+        buf[offset..offset + MLDSA65_PUBLIC_KEY_BYTES].copy_from_slice(&self.ext_pubkey2);
+        offset += MLDSA65_PUBLIC_KEY_BYTES;
+        buf[offset..offset + MLDSA65_SIGNATURE_BYTES].copy_from_slice(&self.ext_signature2);
+
+        Ok(())
+    }
+
+    /// Parse a trailer from a byte slice.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
+        if data.len() < Self::SIZE {
+            return Err(Error::ExtSigTooLong);
+        }
+
+        let mut offset = 0;
+        let mut ext_pubkey1 = [0u8; MLDSA65_PUBLIC_KEY_BYTES];
+        ext_pubkey1.copy_from_slice(&data[offset..offset + MLDSA65_PUBLIC_KEY_BYTES]);
+        offset += MLDSA65_PUBLIC_KEY_BYTES;
+
+        let mut ext_signature1 = [0u8; MLDSA65_SIGNATURE_BYTES];
+        ext_signature1.copy_from_slice(&data[offset..offset + MLDSA65_SIGNATURE_BYTES]);
+        offset += MLDSA65_SIGNATURE_BYTES;
+
+        let mut ext_pubkey2 = [0u8; MLDSA65_PUBLIC_KEY_BYTES];
+        ext_pubkey2.copy_from_slice(&data[offset..offset + MLDSA65_PUBLIC_KEY_BYTES]);
+        offset += MLDSA65_PUBLIC_KEY_BYTES;
+
+        let mut ext_signature2 = [0u8; MLDSA65_SIGNATURE_BYTES];
+        ext_signature2.copy_from_slice(&data[offset..offset + MLDSA65_SIGNATURE_BYTES]);
+
+        Ok(Self {
+            ext_pubkey1,
+            ext_signature1,
+            ext_pubkey2,
+            ext_signature2,
+        })
+    }
+
+    /// Validate fields in trailer.
+    pub fn validate_fields(&self) -> Result<(), Error> {
+        // If a signature is zero, corresponding pubkey must also be zero.
+        if is_zero(&self.ext_signature1) && !is_zero(&self.ext_pubkey1) {
+            return Err(Error::InvalidExtPubkey1);
+        }
+        if is_zero(&self.ext_signature2) && !is_zero(&self.ext_pubkey2) {
+            return Err(Error::InvalidExtPubkey2);
+        }
+
+        Ok(())
+    }
+
+    /// Verify the extended signatures in this trailer.
+    pub fn verify_signatures(
+        &self,
+        hash: [u8; 32],
+        known_ext_signers: &[[u8; MLDSA65_PUBLIC_KEY_BYTES]],
+        mldsa: &impl Mldsa65Verify,
+    ) -> Result<(), Error> {
+        if !is_zero(&self.ext_signature1) {
+            // Trusted scheme only
+            if !known_ext_signers.is_empty() && !known_ext_signers.contains(&self.ext_pubkey1) {
+                return Err(Error::UnknownExtPubkey1);
+            }
+            if mldsa.verify_mldsa65(hash, self.ext_signature1, self.ext_pubkey1)
+                != VerificationResult::Valid
+            {
+                return Err(Error::InvalidExtSignature1);
+            }
+        }
+        if !is_zero(&self.ext_signature2) {
+            if !known_ext_signers.is_empty()
+                && !known_ext_signers.contains(&self.ext_pubkey2)
+                && !is_zero(&self.ext_signature1)
+            {
+                // Trusted scheme only
+                return Err(Error::UnknownExtPubkey2);
+            }
+            if mldsa.verify_mldsa65(hash, self.ext_signature2, self.ext_pubkey2)
+                != VerificationResult::Valid
+            {
+                return Err(Error::InvalidExtSignature2);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Trailer enum for different extended signature types.
+#[cfg(feature = "extended-signatures")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Trailer {
+    /// No extended signatures.
+    None,
+    /// MLDSA-65 trailer with two public keys and signatures.
+    MlDsa65(Mldsa65Trailer),
+}
+
+#[cfg(feature = "extended-signatures")]
+impl Trailer {
+    /// Get the extended signature type.
+    pub fn ext_sig_type(&self) -> ExtSigType {
+        match self {
+            Self::None => ExtSigType::None,
+            Self::MlDsa65(_) => ExtSigType::MlDsa65,
+        }
+    }
+
+    /// Get the total size of the trailer in bytes.
+    pub const fn size(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::MlDsa65(_) => Mldsa65Trailer::SIZE,
+        }
+    }
+
+    /// Serialize the trailer to a byte slice.
+    pub fn serialize(&self, buf: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::MlDsa65(trailer) => trailer.serialize(buf),
+        }
+    }
+
+    /// Parse a trailer from a byte slice based on the extended signature type.
+    pub fn parse(data: &[u8], ext_sig_type: ExtSigType) -> Result<Self, Error> {
+        match ext_sig_type {
+            ExtSigType::None => Ok(Self::None),
+            ExtSigType::MlDsa65 => {
+                let trailer = Mldsa65Trailer::parse(data)?;
+                Ok(Self::MlDsa65(trailer))
+            }
+        }
+    }
+
+    /// Validate fields in trailer.
+    pub fn validate_fields(&self) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::MlDsa65(trailer) => trailer.validate_fields(),
+        }
+    }
+
+    /// First extended public key.
+    pub fn ext_pubkey1(&self) -> Option<[u8; MLDSA65_PUBLIC_KEY_BYTES]> {
+        match self {
+            Self::None => None,
+            Self::MlDsa65(trailer) => Some(trailer.ext_pubkey1),
+        }
+    }
+
+    /// First extended signature.
+    pub fn ext_signature1(&self) -> Option<[u8; MLDSA65_SIGNATURE_BYTES]> {
+        match self {
+            Self::None => None,
+            Self::MlDsa65(trailer) => Some(trailer.ext_signature1),
+        }
+    }
+
+    /// Second extended public key.
+    pub fn ext_pubkey2(&self) -> Option<[u8; MLDSA65_PUBLIC_KEY_BYTES]> {
+        match self {
+            Self::None => None,
+            Self::MlDsa65(trailer) => Some(trailer.ext_pubkey2),
+        }
+    }
+
+    /// Second extended signature.
+    pub fn ext_signature2(&self) -> Option<[u8; MLDSA65_SIGNATURE_BYTES]> {
+        match self {
+            Self::None => None,
+            Self::MlDsa65(trailer) => Some(trailer.ext_signature2),
+        }
+    }
+
+    /// Add an extended signature to the trailer.
+    ///
+    /// This method adds a signature to the first available slot.
+    /// If the trailer is None, it will be converted to MlDsa65.
+    ///
+    /// # Arguments
+    /// * `signer` - MLDSA-65 signer implementation
+    /// * `msg` - 32-byte message to sign
+    ///
+    /// # Returns
+    /// * `Ok(())` if signature was added successfully
+    /// * `Err(Error::ExtSigSlotsFull)` if both signature slots are already occupied
+    pub fn add_extended_signature(
+        &mut self,
+        signer: &impl Mldsa65Sign,
+        msg: [u8; 32],
+    ) -> Result<(), Error> {
+        match self {
+            Self::None => {
+                // Convert None to MlDsa65 and add first signature
+                let mut trailer = Mldsa65Trailer::new();
+                trailer.add_extended_signature(signer, msg)?;
+                *self = Self::MlDsa65(trailer);
+                Ok(())
+            }
+            Self::MlDsa65(trailer) => {
+                // Add signature to existing MlDsa65 trailer
+                trailer.add_extended_signature(signer, msg)
+            }
+        }
+    }
+
+    /// Verify extended signatures in this trailer.
+    pub fn verify_signatures(
+        &self,
+        hash: [u8; 32],
+        known_ext_signers: &[[u8; MLDSA65_PUBLIC_KEY_BYTES]],
+        mldsa: &impl Mldsa65Verify,
+    ) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::MlDsa65(trailer) => trailer.verify_signatures(hash, known_ext_signers, mldsa),
+        }
+    }
 }
 
 impl Header {
@@ -161,6 +560,38 @@ impl Header {
         self.signature2
     }
 
+    /// The type of the extended signature.
+    #[cfg(feature = "extended-signatures")]
+    pub fn ext_sig_type(&self) -> Result<ExtSigType, Error> {
+        ExtSigType::try_from(self.ext_sig_type)
+    }
+
+    /// The extended signature trailer.
+    #[cfg(feature = "extended-signatures")]
+    pub fn trailer(&self) -> &Trailer {
+        &self.trailer
+    }
+
+    /// Add an extended signature to the header.
+    ///
+    /// This method adds an MLDSA-65 signature using the header's binary hash as the message.
+    /// The signature is added to the first available slot in the trailer.
+    /// If the trailer is None, it will be converted to MlDsa65.
+    ///
+    /// # Arguments
+    /// * `signer` - MLDSA-65 signer implementation
+    ///
+    /// # Returns
+    /// * `Ok(())` if signature was added successfully
+    /// * `Err(Error::ExtSigSlotsFull)` if both signature slots are already occupied
+    #[cfg(feature = "extended-signatures")]
+    pub fn add_extended_signature(&mut self, signer: &impl Mldsa65Sign) -> Result<(), Error> {
+        if self.ext_sig_type != 1 {
+            return Err(Error::HeaderNoExtSig);
+        }
+        self.trailer.add_extended_signature(signer, self.hash)
+    }
+
     /// Hash of the binary that this header is for.
     ///
     /// All zeros if the header was created using
@@ -181,21 +612,36 @@ impl Header {
     pub fn trust(&self) -> Trust {
         self.trust
     }
+}
 
+/// Configuration for header signing.
+pub struct SignConfig<'a> {
+    pub magic: Magic,
+    pub version: &'a str,
+    pub timestamp: u32,
+    pub signer: Signer,
+    pub binary: &'a [u8],
+    pub header_size: usize,
+    pub ext_sig_type: u8,
+}
+
+impl Header {
     /// Create a new header and sign it.
-    #[allow(clippy::too_many_arguments)]
     pub fn sign_new(
-        magic: Magic,
-        version: &str,
-        timestamp: u32,
-        signer: Signer,
-        binary: &[u8],
+        config: SignConfig,
         sha: &impl Sha256,
         secp: &impl Secp256k1Sign,
-        header_size: usize,
     ) -> Result<Self, Error> {
-        let mut header = Self::new_unsigned(magic, version, timestamp, binary, sha, header_size)?;
-        match signer {
+        let mut header = Self::new_unsigned(
+            config.magic,
+            config.version,
+            config.timestamp,
+            config.binary,
+            sha,
+            config.header_size,
+            config.ext_sig_type,
+        )?;
+        match config.signer {
             Signer::Trusted => {
                 // Trusted key is used, so both first and second signatures need to be filled
                 // in. This key is used for the first signature.
@@ -222,6 +668,7 @@ impl Header {
         binary: &[u8],
         sha: &impl Sha256,
         header_size: usize,
+        ext_sig_type: u8,
     ) -> Result<Self, Error> {
         // Validate the version string.
         #[cfg(feature = "semver")]
@@ -246,6 +693,9 @@ impl Header {
             signature1: [0; 64],
             pubkey2: [0; 33],
             signature2: [0; 64],
+            ext_sig_type,
+            #[cfg(feature = "extended-signatures")]
+            trailer: Trailer::None,
             size: header_size,
             hash: [0; 32],
             bin_hash: [0; 32],
@@ -253,7 +703,8 @@ impl Header {
         };
         header.set_date(timestamp);
         header.set_version(version)?;
-        let reserved = [0; Self::MAX_SIZE];
+        let mut reserved = [0; Self::MAX_SIZE];
+        reserved[0] = ext_sig_type;
         header.hash(
             &reserved[..header_size - header.payload_size()],
             binary,
@@ -271,6 +722,7 @@ impl Header {
     ///
     /// If `data` doesn't start with one of `magics`, it has no header and
     /// `None` is returned.
+    #[allow(clippy::too_many_arguments)]
     pub fn parse(
         data: &[u8],
         magics: &[Magic],
@@ -278,6 +730,9 @@ impl Header {
         sha: &impl Sha256,
         secp: &impl Secp256k1Verify,
         header_size: usize,
+        #[cfg(feature = "extended-signatures")]
+        known_ext_signers: &[[u8; MLDSA65_PUBLIC_KEY_BYTES]],
+        #[cfg(feature = "extended-signatures")] mldsa: &impl Mldsa65Verify,
     ) -> Result<Option<Self>, Error> {
         if header_size > Self::MAX_SIZE {
             return Err(Error::HeaderTooLong);
@@ -294,12 +749,37 @@ impl Header {
         }
 
         let reserved = &data[header.payload_size()..header_size];
-        let binary = &data[header_size..];
+        let binary_end = header_size + header.bin_size() as usize;
+        let binary = if binary_end <= data.len() {
+            &data[header_size..binary_end]
+        } else {
+            return Err(Error::InvalidBinarySize {
+                header: header.bin_size(),
+                actual: (data.len() - header_size) as u32,
+            });
+        };
         header.hash(reserved, binary, sha);
         header.verify_signatures(known_signers, secp)?;
         header.update_trust(known_signers)?;
         header.validate_fields(binary, true)?;
-
+        #[cfg(feature = "extended-signatures")]
+        {
+            let ext_sig_end =
+                header_size + header.bin_size() as usize + header.ext_sig_type()?.trailer_size();
+            let ext_sig = if ext_sig_end <= data.len() {
+                &data[header_size + header.bin_size() as usize..ext_sig_end]
+            } else {
+                return Err(Error::InvalidExtSigSize {
+                    header: header.ext_sig_type()?.trailer_size() as u32,
+                    actual: (data.len() - header_size - header.bin_size() as usize) as u32,
+                });
+            };
+            // Parse and verify extended signatures using the trailer
+            let trailer = Trailer::parse(ext_sig, header.ext_sig_type()?)?;
+            trailer.validate_fields()?;
+            trailer.verify_signatures(header.hash, known_ext_signers, mldsa)?;
+            header.trailer = trailer;
+        }
         Ok(Some(header))
     }
 
@@ -324,10 +804,43 @@ impl Header {
         let Some(header) = Self::deserialize(data, magics, header_size)? else {
             return Ok(None);
         };
-        match header.validate_fields(&data[header.size..], check_size) {
-            Ok(()) => Ok(Some(header)),
-            Err(e) => Err(e),
+
+        #[cfg(feature = "extended-signatures")]
+        let mut header = header;
+        let binary_end = header.size + header.bin_size() as usize;
+        let binary = if binary_end <= data.len() {
+            &data[header.size..binary_end]
+        } else {
+            return Err(Error::InvalidBinarySize {
+                header: header.bin_size(),
+                actual: (data.len() - header.size) as u32,
+            });
+        };
+        header.validate_fields(binary, check_size)?;
+        #[cfg(feature = "extended-signatures")]
+        {
+            if check_size {
+                let ext_sig_end = header.size
+                    + header.bin_size() as usize
+                    + header.ext_sig_type()?.trailer_size();
+                if ext_sig_end > data.len() {
+                    return Err(Error::InvalidExtSigSize {
+                        header: header.ext_sig_type()?.trailer_size() as u32,
+                        actual: (data.len() - header.size - header.bin_size() as usize) as u32,
+                    });
+                };
+            }
+            // Parse extended signatures if present
+            if header.ext_sig_type()?.trailer_size() > 0 {
+                let ext_sig_start = header.size + header.bin_size() as usize;
+                let ext_sig_end = ext_sig_start + header.ext_sig_type()?.trailer_size();
+                if ext_sig_end <= data.len() {
+                    let ext_sig = &data[ext_sig_start..ext_sig_end];
+                    header.trailer = Trailer::parse(ext_sig, header.ext_sig_type()?)?;
+                }
+            }
         }
+        Ok(Some(header))
     }
 
     /// Parse a header whose signature slots are both empty, computing its
@@ -446,7 +959,8 @@ impl Header {
         buf[79..143].copy_from_slice(&self.signature1);
         buf[143..176].copy_from_slice(&self.pubkey2);
         buf[176..240].copy_from_slice(&self.signature2);
-        buf[240..self.size].fill(0);
+        buf[240] = self.ext_sig_type;
+        buf[241..self.size].fill(0);
 
         Ok(())
     }
@@ -556,6 +1070,7 @@ impl Header {
         let signature1 = data[79..143].try_into().unwrap();
         let pubkey2 = data[143..176].try_into().unwrap();
         let signature2 = data[176..240].try_into().unwrap();
+        let ext_sig_type = data[240];
 
         Ok(Some(Self {
             size: header_size,
@@ -568,6 +1083,9 @@ impl Header {
             signature1,
             pubkey2,
             signature2,
+            ext_sig_type,
+            #[cfg(feature = "extended-signatures")]
+            trailer: Trailer::None,
             hash: [0; 32],
             bin_hash: [0; 32],
             trust: Trust::Unverified,
@@ -701,7 +1219,7 @@ impl Header {
 
         // Verify that the binary size is correct if requested
         if check_size {
-            let bin_size = u32::from_le_bytes(self.bin_size);
+            let bin_size = self.bin_size();
             let actual_bin_size = u32::try_from(binary.len()).map_err(|_| Error::BinaryTooLong)?;
             if bin_size != actual_bin_size {
                 return Err(Error::InvalidBinarySize {
@@ -717,6 +1235,23 @@ impl Header {
         }
         if self.signature2 == [0; 64] && self.pubkey2 != [0; 33] {
             return Err(Error::InvalidPubkey2);
+        }
+
+        #[cfg(feature = "extended-signatures")]
+        // Verify that extended signatures declaration are correct
+        match self.ext_sig_type()? {
+            ExtSigType::None => {
+                if self.ext_sig_type()?.trailer_size() != 0 {
+                    return Err(Error::InvalidExtSigLen);
+                };
+            }
+            ExtSigType::MlDsa65 => {
+                if self.ext_sig_type()?.trailer_size()
+                    != (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES) * 2
+                {
+                    return Err(Error::InvalidExtSigLen);
+                };
+            }
         }
 
         Ok(())
@@ -836,7 +1371,10 @@ pub enum Error {
     HeaderAlreadySigned,
     InvalidDateTrailingBytes,
     InvalidDateUtf8,
-    InvalidBinarySize { header: u32, actual: u32 },
+    InvalidBinarySize {
+        header: u32,
+        actual: u32,
+    },
     InvalidPubkey1,
     InvalidPubkey2,
     InvalidReservedBytes,
@@ -856,6 +1394,33 @@ pub enum Error {
     BrokenSignatures,
     InvalidSize,
     HashError,
+    #[cfg(feature = "extended-signatures")]
+    ExtSigTooLong,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtSigSize {
+        header: u32,
+        actual: u32,
+    },
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtPubkey1,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtPubkey2,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtSignature1,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtSignature2,
+    #[cfg(feature = "extended-signatures")]
+    UnknownExtPubkey1,
+    #[cfg(feature = "extended-signatures")]
+    UnknownExtPubkey2,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtSigType,
+    #[cfg(feature = "extended-signatures")]
+    InvalidExtSigLen,
+    #[cfg(feature = "extended-signatures")]
+    ExtSigSlotsFull,
+    #[cfg(feature = "extended-signatures")]
+    HeaderNoExtSig,
 }
 
 impl core::fmt::Display for Error {
@@ -900,6 +1465,38 @@ impl core::fmt::Display for Error {
             Self::BrokenSignatures => write!(f, "broken signatures scheme in header"),
             Self::InvalidSize => write!(f, "binary size in the header doesn't match actual size"),
             Self::HashError => write!(f, "error during streaming hash computation"),
+            #[cfg(feature = "extended-signatures")]
+            Self::ExtSigTooLong => write!(f, "extended signatures too long"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtSigSize {
+                header: in_header,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "invalid extended signatures size in header: should be {actual}, but is {in_header}",
+                )
+            }
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtPubkey1 => write!(f, "invalid extended pubkey1"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtPubkey2 => write!(f, "invalid extended pubkey2"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtSignature1 => write!(f, "invalid extended signature1"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtSignature2 => write!(f, "invalid extended signature2"),
+            #[cfg(feature = "extended-signatures")]
+            Self::UnknownExtPubkey1 => write!(f, "unknown extended pubkey1"),
+            #[cfg(feature = "extended-signatures")]
+            Self::UnknownExtPubkey2 => write!(f, "unknown extended pubkey2"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtSigType => write!(f, "invalid extended signatures type in header"),
+            #[cfg(feature = "extended-signatures")]
+            Self::InvalidExtSigLen => write!(f, "invalid extended signatures length in header"),
+            #[cfg(feature = "extended-signatures")]
+            Self::ExtSigSlotsFull => write!(f, "extended signature slots are full"),
+            #[cfg(feature = "extended-signatures")]
+            Self::HeaderNoExtSig => write!(f, "header was not created with extended signatures"),
         }
     }
 }
