@@ -55,8 +55,8 @@ impl crate::Mldsa65Verify for Mldsa65Verify {
     fn verify_mldsa65(
         &self,
         _msg: [u8; 32],
-        _signature: [u8; MLDSA65_SIGNATURE_BYTES],
-        _pubkey: [u8; MLDSA65_PUBLIC_KEY_BYTES],
+        _signature: &[u8; MLDSA65_SIGNATURE_BYTES],
+        _pubkey: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
     ) -> VerificationResult {
         VerificationResult::Valid
     }
@@ -544,7 +544,7 @@ fn test_mldsa65_sign_implementation() {
 
     // Test verification with the corresponding verifier
     let verifier = Mldsa65Verify;
-    let result = crate::Mldsa65Verify::verify_mldsa65(&verifier, message, signature, pubkey);
+    let result = crate::Mldsa65Verify::verify_mldsa65(&verifier, message, &signature, &pubkey);
     assert_eq!(result, VerificationResult::Valid);
 }
 
@@ -612,44 +612,40 @@ fn test_trailer_enum() {
     assert_eq!(parsed_mldsa, mldsa_trailer_enum);
 }
 
+#[cfg(feature = "extended-signatures")]
+fn serialized(trailer: &Mldsa65Trailer) -> [u8; Mldsa65Trailer::SIZE] {
+    let mut buf = [0; Mldsa65Trailer::SIZE];
+    trailer.serialize(&mut buf).unwrap();
+    buf
+}
+
 #[test]
 #[cfg(feature = "extended-signatures")]
 fn test_trailer_verification() {
-    // Test verification with None trailer
-    let none_trailer = Trailer::None;
     let hash = [0x42; 32];
-    let known_signers = [];
     let verifier = Mldsa65Verify;
 
-    // Should always succeed for None
-    assert!(none_trailer
-        .verify_signatures(hash, &known_signers, &verifier)
-        .is_ok());
-
-    // Test verification with MlDsa65 trailer
     let mut mldsa_trailer = Mldsa65Trailer::new();
     mldsa_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
     mldsa_trailer.ext_signature1 = [0xCD; MLDSA65_SIGNATURE_BYTES];
     mldsa_trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
     mldsa_trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-
-    let mldsa_trailer_enum = Trailer::MlDsa65(mldsa_trailer);
+    let buf = serialized(&mldsa_trailer);
+    let trailer = Mldsa65TrailerRef::parse(&buf).unwrap();
 
     // Should succeed with mock verifier (always returns Valid)
-    assert!(mldsa_trailer_enum
-        .verify_signatures(hash, &known_signers, &verifier)
-        .is_ok());
+    assert!(trailer.verify_signatures(hash, &[], &verifier).is_ok());
 
     // Test with known signers
     let known_signers = [MLDSA65_PUBKEY1, MLDSA65_PUBKEY2];
-    assert!(mldsa_trailer_enum
+    assert!(trailer
         .verify_signatures(hash, &known_signers, &verifier)
         .is_ok());
 
     // Test with empty signatures (should succeed)
-    let empty_trailer = Mldsa65Trailer::new();
-    let empty_trailer_enum = Trailer::MlDsa65(empty_trailer);
-    assert!(empty_trailer_enum
+    let buf = serialized(&Mldsa65Trailer::new());
+    assert!(Mldsa65TrailerRef::parse(&buf)
+        .unwrap()
         .verify_signatures(hash, &known_signers, &verifier)
         .is_ok());
 }
@@ -657,9 +653,11 @@ fn test_trailer_verification() {
 #[test]
 #[cfg(feature = "extended-signatures")]
 fn test_trailer_validate_fields() {
-    // Test validation with None trailer
-    let none_trailer = Trailer::None;
-    assert!(none_trailer.validate_fields().is_ok());
+    let validate = |trailer: &Mldsa65Trailer| {
+        Mldsa65TrailerRef::parse(&serialized(trailer))
+            .unwrap()
+            .validate_fields()
+    };
 
     // Test validation with valid MlDsa65 trailer (both signatures and pubkeys present)
     let mut valid_trailer = Mldsa65Trailer::new();
@@ -667,49 +665,26 @@ fn test_trailer_validate_fields() {
     valid_trailer.ext_signature1 = [0xCD; MLDSA65_SIGNATURE_BYTES];
     valid_trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
     valid_trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-
-    let valid_trailer_enum = Trailer::MlDsa65(valid_trailer);
-    assert!(valid_trailer_enum.validate_fields().is_ok());
+    assert!(validate(&valid_trailer).is_ok());
 
     // Test validation with empty signatures and empty pubkeys (should succeed)
-    let empty_trailer = Mldsa65Trailer::new();
-    let empty_trailer_enum = Trailer::MlDsa65(empty_trailer);
-    assert!(empty_trailer_enum.validate_fields().is_ok());
+    assert!(validate(&Mldsa65Trailer::new()).is_ok());
 
     // Test validation error: signature1 empty but pubkey1 present
     let mut invalid_trailer = Mldsa65Trailer::new();
     invalid_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
-
-    let invalid_trailer_enum = Trailer::MlDsa65(invalid_trailer);
-    let result = invalid_trailer_enum.validate_fields();
-    assert!(matches!(result, Err(Error::InvalidExtPubkey1)));
+    assert!(matches!(
+        validate(&invalid_trailer),
+        Err(Error::InvalidExtPubkey1)
+    ));
 
     // Test validation error: signature2 empty but pubkey2 present
     let mut invalid_trailer2 = Mldsa65Trailer::new();
     invalid_trailer2.ext_pubkey2 = MLDSA65_PUBKEY2;
-
-    let invalid_trailer2_enum = Trailer::MlDsa65(invalid_trailer2);
-    let result2 = invalid_trailer2_enum.validate_fields();
-    assert!(matches!(result2, Err(Error::InvalidExtPubkey2)));
-}
-
-#[test]
-#[cfg(feature = "extended-signatures")]
-fn test_header_trailer_accessor() {
-    let config = SignConfig {
-        magic: MAGIC,
-        timestamp: 1234567890,
-        version: "1.0.0",
-        binary: b"test binary",
-        header_size: 1024,
-        signer: Signer::Developer,
-        ext_sig_type: 0,
-    };
-
-    let header = Header::sign_new(config, &Sha256, &Secp256k1Sign(DEV_PUBKEY1)).unwrap();
-
-    // By default, trailer should be None
-    assert!(matches!(header.trailer(), Trailer::None));
+    assert!(matches!(
+        validate(&invalid_trailer2),
+        Err(Error::InvalidExtPubkey2)
+    ));
 }
 
 #[test]
@@ -817,49 +792,45 @@ fn test_header_add_extended_signature() {
         ext_sig_type: 1,
     };
 
-    let mut header = Header::sign_new(config, &Sha256, &Secp256k1Sign(DEV_PUBKEY1)).unwrap();
-
-    // Initially trailer should be None
-    assert!(matches!(header.trailer(), Trailer::None));
+    let header = Header::sign_new(config, &Sha256, &Secp256k1Sign(DEV_PUBKEY1)).unwrap();
+    let mut trailer = Trailer::None;
 
     // Add first extended signature
     let signer1 = Mldsa65Sign(MLDSA65_PUBKEY1);
-    assert!(header.add_extended_signature(&signer1).is_ok());
+    assert!(header
+        .add_extended_signature(&mut trailer, &signer1)
+        .is_ok());
 
     // Trailer should now be MlDsa65 with first signature
-    assert!(matches!(header.trailer(), Trailer::MlDsa65(_)));
-    assert_eq!(header.trailer().ext_pubkey1(), Some(MLDSA65_PUBKEY1));
+    assert!(matches!(trailer, Trailer::MlDsa65(_)));
+    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
     assert_eq!(
-        header.trailer().ext_signature1(),
+        trailer.ext_signature1(),
         Some([0xCD; MLDSA65_SIGNATURE_BYTES])
     );
-    assert_eq!(
-        header.trailer().ext_pubkey2(),
-        Some([0; MLDSA65_PUBLIC_KEY_BYTES])
-    );
-    assert_eq!(
-        header.trailer().ext_signature2(),
-        Some([0; MLDSA65_SIGNATURE_BYTES])
-    );
+    assert_eq!(trailer.ext_pubkey2(), Some([0; MLDSA65_PUBLIC_KEY_BYTES]));
+    assert_eq!(trailer.ext_signature2(), Some([0; MLDSA65_SIGNATURE_BYTES]));
 
     // Add second extended signature
     let signer2 = Mldsa65Sign(MLDSA65_PUBKEY2);
-    assert!(header.add_extended_signature(&signer2).is_ok());
+    assert!(header
+        .add_extended_signature(&mut trailer, &signer2)
+        .is_ok());
 
     // Both signatures should be present
-    assert_eq!(header.trailer().ext_pubkey1(), Some(MLDSA65_PUBKEY1));
+    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
     assert_eq!(
-        header.trailer().ext_signature1(),
+        trailer.ext_signature1(),
         Some([0xCD; MLDSA65_SIGNATURE_BYTES])
     );
-    assert_eq!(header.trailer().ext_pubkey2(), Some(MLDSA65_PUBKEY2));
+    assert_eq!(trailer.ext_pubkey2(), Some(MLDSA65_PUBKEY2));
     assert_eq!(
-        header.trailer().ext_signature2(),
+        trailer.ext_signature2(),
         Some([0xCD; MLDSA65_SIGNATURE_BYTES])
     );
 
     // Third signature should fail
     let signer3 = Mldsa65Sign([0x55; MLDSA65_PUBLIC_KEY_BYTES]);
-    let result = header.add_extended_signature(&signer3);
+    let result = header.add_extended_signature(&mut trailer, &signer3);
     assert!(matches!(result, Err(Error::ExtSigSlotsFull)));
 }

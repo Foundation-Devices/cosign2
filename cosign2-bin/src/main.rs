@@ -173,7 +173,11 @@ where
                         header.ext_sig_type()?,
                     )
                     .map_err(Error::Stdout)?;
-                    match header.trailer() {
+                    let trailer_start = header_size + header.bin_size() as usize;
+                    match cosign2::Trailer::parse(
+                        &input_buf[trailer_start..],
+                        header.ext_sig_type()?,
+                    )? {
                         cosign2::Trailer::MlDsa65(mldsa_trailer) => {
                             writeln!(
                                 &mut stdout,
@@ -281,7 +285,7 @@ where
             }
             let magic = magic.or(existing_magic);
 
-            let (mut header, binary) = match cosign2::Header::parse(
+            let (header, binary, mut trailer) = match cosign2::Header::parse(
                 &input_buf,
                 magic.as_slice(),
                 known_pubkeys.as_slice(),
@@ -304,7 +308,15 @@ where
                     }
                     header.add_second_signature(&Secp256k1Sign::new(secret))?;
                     let bin_size = header.bin_size() as usize;
-                    (header, &input_buf[header_size..header_size + bin_size])
+                    let trailer = cosign2::Trailer::parse(
+                        &input_buf[header_size + bin_size..],
+                        header.ext_sig_type()?,
+                    )?;
+                    (
+                        header,
+                        &input_buf[header_size..header_size + bin_size],
+                        trailer,
+                    )
                 }
                 // If no header is present, create and sign a new header.
                 None => {
@@ -325,13 +337,16 @@ where
                         &Sha256,
                         &Secp256k1Sign::new(secret),
                     )?;
-                    (header, input_buf.as_slice())
+                    (header, input_buf.as_slice(), cosign2::Trailer::None)
                 }
             };
 
             if let Some(ext_secret) = ext_secret {
                 let ext_pubkey = ext_pubkey.expect("checked when parsing the arguments");
-                header.add_extended_signature(&Mldsa65Sign::new(&ext_secret, &ext_pubkey)?)?;
+                header.add_extended_signature(
+                    &mut trailer,
+                    &Mldsa65Sign::new(&ext_secret, &ext_pubkey)?,
+                )?;
             }
 
             // Write the signed header and binary to output file.
@@ -347,9 +362,9 @@ where
                 .map_err(Error::WriteOutputFile)?;
 
             // Write extended signature trailer if present
-            if header.trailer().size() > 0 {
-                let mut trailer_buf = vec![0; header.trailer().size()];
-                header.trailer().serialize(&mut trailer_buf)?;
+            if trailer.size() > 0 {
+                let mut trailer_buf = vec![0; trailer.size()];
+                trailer.serialize(&mut trailer_buf)?;
                 output
                     .file()
                     .write_all(&trailer_buf)
@@ -476,14 +491,14 @@ impl cosign2::Mldsa65Verify for MldsaVerifier {
     fn verify_mldsa65(
         &self,
         msg: [u8; 32],
-        signature: [u8; cosign2::MLDSA65_SIGNATURE_BYTES],
-        pubkey: [u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES],
+        signature: &[u8; cosign2::MLDSA65_SIGNATURE_BYTES],
+        pubkey: &[u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES],
     ) -> cosign2::VerificationResult {
-        let pk = match pqcrypto_mldsa::mldsa65::PublicKey::from_bytes(&pubkey) {
+        let pk = match pqcrypto_mldsa::mldsa65::PublicKey::from_bytes(pubkey) {
             Ok(pk) => pk,
             Err(_) => return cosign2::VerificationResult::Invalid,
         };
-        let sig = match pqcrypto_mldsa::mldsa65::DetachedSignature::from_bytes(&signature) {
+        let sig = match pqcrypto_mldsa::mldsa65::DetachedSignature::from_bytes(signature) {
             Ok(sig) => sig,
             Err(_) => return cosign2::VerificationResult::Invalid,
         };
