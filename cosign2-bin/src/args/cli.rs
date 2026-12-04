@@ -11,7 +11,15 @@ pub struct Args {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExtSigType {
+    None,
+    #[clap(name = "ml-dsa-65")]
+    MlDsa65,
+}
+
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Dump the header contents to stdout.
     Dump {
@@ -38,6 +46,13 @@ pub enum Command {
         /// Read the PEM-encoded secret key from stdin, so it never has to exist as a file.
         #[clap(long)]
         secret_stdin: bool,
+        /// The extended public key in hex, verified against the extended secret key to avoid
+        /// accidental signing.
+        #[clap(long)]
+        ext_pubkey: Option<String>,
+        /// Path to the PEM-encoded (PKCS#8) ML-DSA-65 secret key.
+        #[clap(long)]
+        ext_secret: Option<PathBuf>,
         /// Path to config file.
         #[clap(long, short)]
         config: Option<PathBuf>,
@@ -62,8 +77,14 @@ pub enum Command {
         /// Known public keys to accept signatures from, separated by commas.
         #[clap(long)]
         known_pubkey: Option<Vec<String>>,
+        /// Known extended public keys to accept signatures from, separated by commas.
+        #[clap(long)]
+        ext_known_pubkey: Option<Vec<String>>,
         /// Size of the header in bytes.
         #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
         header_size: u16,
+        /// Type of extended signature to write, with the ECDSA one, in `<output>.mldsa`.
+        #[clap(long, value_enum, default_value_t = ExtSigType::None)]
+        ext_sig_type: ExtSigType,
     },
 }

@@ -1,6 +1,7 @@
 use {
     colored::Colorize,
-    cosign2::VerificationResult,
+    cosign2::{mldsa, VerificationResult},
+    pqcrypto_traits::sign::{DetachedSignature, PublicKey, SecretKey},
     sha2::Digest,
     std::{
         ffi::OsString,
@@ -60,7 +61,7 @@ where
             header_size,
         } => {
             let mut input_buf = Vec::new();
-            std::fs::File::open(input)
+            std::fs::File::open(&input)
                 .map_err(Error::OpenInputFile)?
                 .read_to_end(&mut input_buf)
                 .map_err(Error::ReadInputFile)?;
@@ -146,6 +147,22 @@ where
                         hex::encode(&signature2[32..]),
                     )
                     .map_err(Error::Stdout)?;
+                    if let Some(data) = read_sig_file(&input)? {
+                        let sig_file = mldsa::SigFileRef::parse(&data)?;
+                        sig_file.verify(*header.digest(), &[], &MldsaVerifier)?;
+                        for (label, pubkey) in [
+                            ("mldsa_pub1", sig_file.pubkey1()),
+                            ("mldsa_pub2", sig_file.pubkey2()),
+                        ] {
+                            writeln!(
+                                &mut stdout,
+                                "{:10} {}...",
+                                label.bold(),
+                                hex::encode(&pubkey[..32]),
+                            )
+                            .map_err(Error::Stdout)?;
+                        }
+                    }
                 }
                 None => {
                     writeln!(&mut stdout, "{}", "no header found".bold()).map_err(Error::Stdout)?
@@ -155,11 +172,13 @@ where
         args::Args::Sign {
             pubkey: expected_pubkey,
             secret,
+            ext_key,
             input: input_path,
             output,
             version,
             magic,
             known_pubkeys,
+            ext_known_pubkeys,
             developer,
             header_size,
         } => {
@@ -176,6 +195,16 @@ where
 
             let known_pubkeys: Vec<_> = known_pubkeys.into_iter().map(|k| k.serialize()).collect();
 
+            let ext_signer = ext_key
+                .map(|(pubkey, secret)| Mldsa65Sign::new(&secret, &pubkey))
+                .transpose()?;
+            if let Some(ext_signer) = &ext_signer {
+                let pubkey = cosign2::mldsa::Mldsa65Sign::pubkey(ext_signer);
+                if !ext_known_pubkeys.is_empty() && !ext_known_pubkeys.contains(&pubkey) {
+                    return Err(Error::UnknownSigner);
+                }
+            }
+
             let mut input_options = std::fs::OpenOptions::new();
             input_options.read(true);
             if let args::Output::InPlace = output {
@@ -185,6 +214,10 @@ where
             let mut input = input_options
                 .open(&input_path)
                 .map_err(Error::OpenInputFile)?;
+            let sig_path = sig_file_path(match &output {
+                args::Output::InPlace => &input_path,
+                args::Output::File(path) => path,
+            });
             let output = match output {
                 args::Output::InPlace => OutputFile::InPlace(
                     // When working in-place, first write to a temporary file. The temporary
@@ -222,7 +255,7 @@ where
             }
             let magic = magic.or(existing_magic);
 
-            let (header, binary) = match cosign2::Header::parse(
+            let (header, binary, ext_signer_slot) = match cosign2::Header::parse(
                 &input_buf,
                 magic.as_slice(),
                 known_pubkeys.as_slice(),
@@ -242,7 +275,7 @@ where
                         _ => {}
                     }
                     header.add_second_signature(&Secp256k1Sign::new(secret))?;
-                    (header, &input_buf[header_size..])
+                    (header, &input_buf[header_size..], ExtSlot::SecondTrusted)
                 }
                 // If no header is present, create and sign a new header.
                 None => {
@@ -250,17 +283,13 @@ where
                         magic.ok_or(Error::MagicMissing)?,
                         &version.ok_or(Error::VersionMissing)?.to_string(),
                         chrono::Utc::now().timestamp().try_into().expect("not 2106"),
-                        if developer {
-                            cosign2::Signer::Developer
-                        } else {
-                            cosign2::Signer::Trusted
-                        },
+                        signer(developer),
                         &input_buf,
                         &Sha256,
                         &Secp256k1Sign::new(secret),
                         header_size,
                     )?;
-                    (header, input_buf.as_slice())
+                    (header, input_buf.as_slice(), ExtSlot::First(developer))
                 }
             };
 
@@ -305,9 +334,61 @@ where
             )
             .map_err(Error::ParseOutputFile)?
             .ok_or(Error::ParseOutputFileNoHeader)?;
+
+            if let Some(ext_signer) = &ext_signer {
+                let digest = *header.digest();
+                let (mut sig_file, signer) = match ext_signer_slot {
+                    // A new header has a new digest, so any older signature file is stale.
+                    ExtSlot::First(developer) => (mldsa::SigFile::default(), signer(developer)),
+                    ExtSlot::SecondTrusted => {
+                        let data = read_sig_file(&input_path)?.ok_or(Error::SigFileMissing)?;
+                        mldsa::SigFileRef::parse(&data)?.verify(
+                            digest,
+                            &ext_known_pubkeys,
+                            &MldsaVerifier,
+                        )?;
+                        (mldsa::SigFile::parse(&data)?, cosign2::Signer::Trusted)
+                    }
+                };
+                sig_file.add_signature(signer, ext_signer, digest)?;
+                let mut buf = [0; mldsa::SigFile::SIZE];
+                sig_file.serialize(&mut buf);
+                std::fs::write(&sig_path, buf).map_err(Error::WriteSigFile)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Who signs the ML-DSA slot, the ECDSA signature just made being the header's first or its
+/// second trusted one.
+enum ExtSlot {
+    First(bool),
+    SecondTrusted,
+}
+
+fn signer(developer: bool) -> cosign2::Signer {
+    if developer {
+        cosign2::Signer::Developer
+    } else {
+        cosign2::Signer::Trusted
+    }
+}
+
+fn sig_file_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(mldsa::FILE_EXTENSION);
+    name.into()
+}
+
+/// The signature file next to `path`, if there is one.
+fn read_sig_file(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(sig_file_path(path)) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::ReadSigFile(e)),
+    }
 }
 
 /// The magic of the header `data` starts with, whatever its value, if that header
@@ -388,6 +469,66 @@ impl cosign2::Secp256k1Verify for Secp256k1Verify {
 }
 
 #[derive(Debug, Default)]
+struct MldsaVerifier;
+
+impl mldsa::Mldsa65Verify for MldsaVerifier {
+    fn verify_mldsa65(
+        &self,
+        msg: [u8; 32],
+        signature: &[u8; mldsa::SIGNATURE_BYTES],
+        pubkey: &[u8; mldsa::PUBLIC_KEY_BYTES],
+    ) -> VerificationResult {
+        let (Ok(pubkey), Ok(signature)) = (
+            pqcrypto_mldsa::mldsa65::PublicKey::from_bytes(pubkey),
+            pqcrypto_mldsa::mldsa65::DetachedSignature::from_bytes(signature),
+        ) else {
+            return VerificationResult::Invalid;
+        };
+        match pqcrypto_mldsa::mldsa65::verify_detached_signature(&signature, &msg, &pubkey) {
+            Ok(()) => VerificationResult::Valid,
+            Err(_) => VerificationResult::Invalid,
+        }
+    }
+}
+
+struct Mldsa65Sign {
+    secret_key: pqcrypto_mldsa::mldsa65::SecretKey,
+    pubkey: [u8; mldsa::PUBLIC_KEY_BYTES],
+}
+
+impl Mldsa65Sign {
+    fn new(secret: &[u8], pubkey: &[u8]) -> Result<Self, Error> {
+        let pubkey = pubkey.try_into().map_err(|_| Error::InvalidExtPubkey)?;
+        let secret_key = pqcrypto_mldsa::mldsa65::SecretKey::from_bytes(secret)
+            .map_err(|_| Error::InvalidExtSecret)?;
+        let signer = Self { secret_key, pubkey };
+
+        // The public key can't be derived from the secret key, so check that it verifies a
+        // signature from it.
+        let signature = mldsa::Mldsa65Sign::sign_mldsa65(&signer, [0; 32]);
+        if mldsa::Mldsa65Verify::verify_mldsa65(&MldsaVerifier, [0; 32], &signature, &pubkey)
+            != VerificationResult::Valid
+        {
+            return Err(Error::ExtKeyMismatch);
+        }
+        Ok(signer)
+    }
+}
+
+impl mldsa::Mldsa65Sign for Mldsa65Sign {
+    fn sign_mldsa65(&self, msg: [u8; 32]) -> [u8; mldsa::SIGNATURE_BYTES] {
+        pqcrypto_mldsa::mldsa65::detached_sign(&msg, &self.secret_key)
+            .as_bytes()
+            .try_into()
+            .expect("ML-DSA-65 signature size")
+    }
+
+    fn pubkey(&self) -> [u8; mldsa::PUBLIC_KEY_BYTES] {
+        self.pubkey
+    }
+}
+
+#[derive(Debug, Default)]
 struct Sha256;
 
 impl cosign2::Sha256 for Sha256 {
@@ -453,12 +594,16 @@ enum Error {
     Args(args::Error),
     Cosign2(cosign2::Error),
     CreateTempFile(std::io::Error),
+    ExtKeyMismatch,
+    InvalidExtPubkey,
+    InvalidExtSecret,
     KeyMismatch,
     MagicMismatch {
         header: cosign2::Magic,
         expected: cosign2::Magic,
     },
     MagicMissing,
+    Mldsa(mldsa::Error),
     MoveTempFile(std::io::Error),
     OpenInputFile(std::io::Error),
     OpenOutputFile(std::io::Error),
@@ -466,7 +611,9 @@ enum Error {
     ParseOutputFileNoHeader,
     ReadInputFile(std::io::Error),
     ReadOutputFile(std::io::Error),
+    ReadSigFile(std::io::Error),
     SeekOutputFile(std::io::Error),
+    SigFileMissing,
     Stdout(std::io::Error),
     UnknownSigner,
     VersionMismatch {
@@ -475,11 +622,18 @@ enum Error {
     },
     VersionMissing,
     WriteOutputFile(std::io::Error),
+    WriteSigFile(std::io::Error),
 }
 
 impl From<args::Error> for Error {
     fn from(e: args::Error) -> Self {
         Error::Args(e)
+    }
+}
+
+impl From<mldsa::Error> for Error {
+    fn from(e: mldsa::Error) -> Self {
+        Error::Mldsa(e)
     }
 }
 
@@ -495,6 +649,11 @@ impl std::fmt::Display for Error {
             Error::Args(e) => write!(f, "{e}"),
             Error::Cosign2(e) => write!(f, "{e}"),
             Error::CreateTempFile(e) => write!(f, "failed to create temporary file: {e}"),
+            Error::ExtKeyMismatch => {
+                write!(f, "extended public key does not match extended secret key")
+            }
+            Error::InvalidExtPubkey => write!(f, "invalid ML-DSA-65 public key"),
+            Error::InvalidExtSecret => write!(f, "invalid ML-DSA-65 secret key"),
             Error::KeyMismatch => write!(f, "public key does not match secret key"),
             Error::MagicMismatch { header, expected } => {
                 write!(
@@ -511,6 +670,7 @@ impl std::fmt::Display for Error {
                      to sign a file without a header"
                 )
             }
+            Error::Mldsa(e) => write!(f, "{e}"),
             Error::MoveTempFile(e) => write!(f, "failed to move temporary file to output: {e}"),
             Error::OpenInputFile(e) => write!(f, "failed to open input file: {e}"),
             Error::OpenOutputFile(e) => write!(f, "failed to open output file: {e}"),
@@ -528,7 +688,14 @@ impl std::fmt::Display for Error {
             }
             Error::ReadInputFile(e) => write!(f, "failed to read input file: {e}"),
             Error::ReadOutputFile(e) => write!(f, "failed to read output file: {e}"),
+            Error::ReadSigFile(e) => write!(f, "failed to read ML-DSA signature file: {e}"),
             Error::SeekOutputFile(e) => write!(f, "failed to seek output file: {e}"),
+            Error::SigFileMissing => {
+                write!(
+                    f,
+                    "the input has no ML-DSA signature file to add a signature to"
+                )
+            }
             Error::Stdout(e) => write!(f, "failed to write to stdout: {e}"),
             Error::UnknownSigner => write!(f, "signing key is not in known pubkeys list"),
             Error::VersionMismatch { header, expected } => {
@@ -545,6 +712,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::WriteOutputFile(e) => write!(f, "failed to write to output file: {e}"),
+            Error::WriteSigFile(e) => write!(f, "failed to write ML-DSA signature file: {e}"),
         }
     }
 }

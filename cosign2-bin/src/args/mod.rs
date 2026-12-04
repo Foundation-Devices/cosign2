@@ -1,4 +1,7 @@
-use {clap::Parser, sec1::der::Decode, std::io::Read, std::path::PathBuf, zeroize::Zeroizing};
+use {
+    clap::Parser, pkcs8::PrivateKeyInfo, sec1::der::Decode, std::io::Read, std::path::PathBuf,
+    zeroize::Zeroizing,
+};
 
 mod cli;
 mod config;
@@ -7,6 +10,7 @@ pub use config::Error as ConfigError;
 
 /// Program arguments loaded from the CLI and config file.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Args {
     /// Dump the header contents to stdout.
     Dump {
@@ -18,11 +22,14 @@ pub enum Args {
     Sign {
         pubkey: Option<secp256k1::PublicKey>,
         secret: secp256k1::SecretKey,
+        /// ML-DSA-65 public and secret keys, to also sign `<output>.mldsa`.
+        ext_key: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
         input: PathBuf,
         output: Output,
         version: Option<semver::Version>,
         magic: Option<cosign2::Magic>,
         known_pubkeys: Vec<secp256k1::PublicKey>,
+        ext_known_pubkeys: Vec<[u8; cosign2::mldsa::PUBLIC_KEY_BYTES]>,
         developer: bool,
         header_size: usize,
     },
@@ -54,6 +61,8 @@ where
             pubkey,
             secret,
             secret_stdin,
+            ext_pubkey,
+            ext_secret,
             config,
             input,
             in_place,
@@ -62,7 +71,9 @@ where
             developer,
             magic,
             known_pubkey: known_pubkeys,
+            ext_known_pubkey: ext_known_pubkeys,
             header_size,
+            ext_sig_type,
         } => {
             // Load and validate the config.
             let config = config.map(|c| config::Config::load(&c)).transpose()?;
@@ -82,6 +93,21 @@ where
                 .as_ref()
                 .and_then(|config| config.known_pubkeys.clone());
             let config_magic = config.as_ref().and_then(|config| config.magic.clone());
+            let config_ext_pubkey = config.as_ref().and_then(|config| config.ext_pubkey.clone());
+            let config_ext_secret_path = config
+                .as_ref()
+                .and_then(|config| {
+                    config.ext_secret.as_ref().map(|secret| {
+                        if !secret.is_absolute() {
+                            return Err(Error::SecretPathNotAbsoluteInConfig(secret.clone()));
+                        }
+                        Ok(secret.clone())
+                    })
+                })
+                .transpose()?;
+            let config_ext_known_pubkeys = config
+                .as_ref()
+                .and_then(|config| config.ext_known_pubkeys.clone());
 
             // Reconcile the CLI and config arguments. Error if anything is specified both
             // on the CLI and in the config file.
@@ -106,6 +132,18 @@ where
                 (None, Some(known_pubkeys)) => known_pubkeys,
                 (Some(known_pubkeys), None) => known_pubkeys,
                 (Some(_), Some(_)) => return Err(Error::KnownPubkeysInConfigAndCli),
+            };
+            let ext_pubkey = match (ext_pubkey, config_ext_pubkey) {
+                (Some(_), Some(_)) => return Err(Error::ExtPubkeyInConfigAndCli),
+                (ext_pubkey, config_ext_pubkey) => ext_pubkey.or(config_ext_pubkey),
+            };
+            let ext_secret_path = match (ext_secret, config_ext_secret_path) {
+                (Some(_), Some(_)) => return Err(Error::ExtSecretInConfigAndCli),
+                (ext_secret, config_ext_secret) => ext_secret.or(config_ext_secret),
+            };
+            let ext_known_pubkeys = match (ext_known_pubkeys, config_ext_known_pubkeys) {
+                (Some(_), Some(_)) => return Err(Error::ExtKnownPubkeysInConfigAndCli),
+                (ext_known, config_ext_known) => ext_known.or(config_ext_known).unwrap_or_default(),
             };
             let magic = match (magic, config_magic) {
                 (None, None) => None,
@@ -144,6 +182,33 @@ where
                 .private_key;
             let secret =
                 secp256k1::SecretKey::from_slice(secret).map_err(Error::InvalidSecretKey)?;
+            let ext_key = match ext_sig_type {
+                cli::ExtSigType::None => None,
+                cli::ExtSigType::MlDsa65 => {
+                    let ext_pubkey = hex::decode(ext_pubkey.ok_or(Error::ExtPubkeyMissing)?)
+                        .map_err(|_| Error::InvalidExtPubkeyHex)?;
+                    let path = ext_secret_path.ok_or(Error::ExtSecretMissing)?;
+                    let pem =
+                        Zeroizing::new(std::fs::read(path).map_err(Error::ReadExtSecretFile)?);
+                    let key = pem::parse(&pem)?;
+                    if key.tag() != "PRIVATE KEY" {
+                        return Err(Error::InvalidExtPemTag(key.tag().to_string()));
+                    }
+                    let der = Zeroizing::new(key.into_contents());
+                    let pki =
+                        PrivateKeyInfo::try_from(der.as_slice()).map_err(Error::ParseExtPkcs8)?;
+                    // The raw ML-DSA-65 secret is the last 4032 bytes of the PKCS#8 private key.
+                    let start = pki
+                        .private_key
+                        .len()
+                        .checked_sub(cosign2::mldsa::SECRET_KEY_BYTES)
+                        .ok_or(Error::ExtSecretTooShort(pki.private_key.len()))?;
+                    Some((
+                        ext_pubkey,
+                        Zeroizing::new(pki.private_key[start..].to_vec()),
+                    ))
+                }
+            };
             if in_place && output.is_some() {
                 return Err(Error::InPlaceAndOutputSpecified);
             }
@@ -164,15 +229,26 @@ where
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let ext_known_pubkeys = ext_known_pubkeys
+                .into_iter()
+                .map(|known_pubkey| {
+                    hex::decode(&known_pubkey)
+                        .ok()
+                        .and_then(|p| p.try_into().ok())
+                        .ok_or(Error::InvalidExtKnownPubkey(known_pubkey))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Args::Sign {
                 pubkey,
                 secret,
+                ext_key,
                 input,
                 output,
                 version: binary_version,
                 magic,
                 developer,
                 known_pubkeys,
+                ext_known_pubkeys,
                 header_size: header_size.into(),
             })
         }
@@ -211,6 +287,17 @@ pub enum Error {
     SecretMissing,
     SecretPathNotAbsoluteInConfig(PathBuf),
     SecretStdinAndPath,
+    ExtKnownPubkeysInConfigAndCli,
+    ExtPubkeyInConfigAndCli,
+    ExtPubkeyMissing,
+    ExtSecretInConfigAndCli,
+    ExtSecretMissing,
+    ExtSecretTooShort(usize),
+    InvalidExtKnownPubkey(String),
+    InvalidExtPemTag(String),
+    InvalidExtPubkeyHex,
+    ParseExtPkcs8(pkcs8::Error),
+    ReadExtSecretFile(std::io::Error),
 }
 
 impl From<pem::PemError> for Error {
@@ -277,6 +364,37 @@ impl std::fmt::Display for Error {
             Error::SecretStdinAndPath => {
                 write!(f, "cannot specify both --secret-stdin and --secret")
             }
+            Error::ExtKnownPubkeysInConfigAndCli => {
+                write!(f, "extended known pubkeys specified in both config and cli")
+            }
+            Error::ExtPubkeyInConfigAndCli => {
+                write!(f, "extended pubkey specified in both config and cli")
+            }
+            Error::ExtPubkeyMissing => write!(f, "user did not specify an extended public key"),
+            Error::ExtSecretInConfigAndCli => {
+                write!(f, "extended secret specified in both config and cli")
+            }
+            Error::ExtSecretMissing => write!(f, "user did not specify an extended secret key"),
+            Error::ExtSecretTooShort(len) => {
+                write!(f, "extended secret key too short: {len} bytes")
+            }
+            Error::InvalidExtKnownPubkey(pubkey) => {
+                write!(
+                    f,
+                    r#"user specified invalid extended known public key: "{pubkey}""#
+                )
+            }
+            Error::InvalidExtPemTag(tag) => {
+                write!(
+                    f,
+                    r#"invalid extended PEM tag: "{tag}", expected "PRIVATE KEY""#
+                )
+            }
+            Error::InvalidExtPubkeyHex => {
+                write!(f, "user specified invalid extended public key hex")
+            }
+            Error::ParseExtPkcs8(e) => write!(f, "failed to parse extended secret key: {e}"),
+            Error::ReadExtSecretFile(e) => write!(f, "failed to read extended secret file: {e}"),
         }
     }
 }
