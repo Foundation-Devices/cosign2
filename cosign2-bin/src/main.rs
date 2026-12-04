@@ -87,16 +87,7 @@ where
             // detected with `header_magic`.
             let magic =
                 magic.or_else(|| Some(cosign2::Magic(input_buf.get(..4)?.try_into().ok()?)));
-            match cosign2::Header::parse(
-                &input_buf,
-                magic.as_slice(),
-                &[],
-                &Sha256,
-                &Secp256k1Verify::default(),
-                header_size,
-                &[],
-                &MldsaVerifier::default(),
-            )? {
+            match parse(&input_buf, magic.as_slice(), &[], header_size, &[])? {
                 Some(header) => {
                     let magic = display_magic(header.magic());
                     let timestamp = chrono::DateTime::from_timestamp(header.timestamp().into(), 0)
@@ -173,12 +164,11 @@ where
                         header.ext_sig_type()?,
                     )
                     .map_err(Error::Stdout)?;
-                    let trailer_start = header_size + header.bin_size() as usize;
-                    match cosign2::Trailer::parse(
-                        &input_buf[trailer_start..],
-                        header.ext_sig_type()?,
-                    )? {
-                        cosign2::Trailer::MlDsa65(mldsa_trailer) => {
+                    match header.ext_sig_type()? {
+                        cosign2::ExtSigType::MlDsa65 => {
+                            let mldsa_trailer = cosign2::Mldsa65Trailer::parse(
+                                &input_buf[input_buf.len() - cosign2::Mldsa65Trailer::SIZE..],
+                            )?;
                             writeln!(
                                 &mut stdout,
                                 "{:12} ML-DSA65 extended signatures",
@@ -200,7 +190,7 @@ where
                                 12,
                             )?;
                         }
-                        cosign2::Trailer::None => {
+                        cosign2::ExtSigType::None => {
                             writeln!(&mut stdout, "{:12} No extended signature", "trailer".bold())
                                 .map_err(Error::Stdout)?;
                         }
@@ -226,16 +216,29 @@ where
             ext_known_pubkeys,
             ext_sig_type,
         } => {
-            // Check that user is not accidentally signing with the wrong key.
-            let pubkey = secret.public_key(&secp256k1::Secp256k1::new());
-            if let Some(expected_pubkey) = expected_pubkey {
-                if pubkey != expected_pubkey {
-                    return Err(Error::KeyMismatch);
+            if let Some(secret) = secret {
+                // Check that user is not accidentally signing with the wrong key.
+                let pubkey = secret.public_key(&secp256k1::Secp256k1::new());
+                if let Some(expected_pubkey) = expected_pubkey {
+                    if pubkey != expected_pubkey {
+                        return Err(Error::KeyMismatch);
+                    }
+                }
+                if !known_pubkeys.is_empty() && !known_pubkeys.contains(&pubkey) {
+                    return Err(Error::UnknownSigner);
                 }
             }
-            if !known_pubkeys.is_empty() && !known_pubkeys.contains(&pubkey) {
-                return Err(Error::UnknownSigner);
-            }
+            let ext_signer = ext_secret
+                .map(|ext_secret| {
+                    let ext_pubkey = ext_pubkey.expect("checked when parsing the arguments");
+                    Mldsa65Sign::new(&ext_secret, &ext_pubkey)
+                })
+                .transpose()?;
+            let signer = if developer {
+                cosign2::Signer::Developer
+            } else {
+                cosign2::Signer::Trusted
+            };
 
             let known_pubkeys: Vec<_> = known_pubkeys.into_iter().map(|k| k.serialize()).collect();
 
@@ -285,18 +288,15 @@ where
             }
             let magic = magic.or(existing_magic);
 
-            let (header, binary, mut trailer) = match cosign2::Header::parse(
+            let (mut header, mut binary) = match parse(
                 &input_buf,
                 magic.as_slice(),
-                known_pubkeys.as_slice(),
-                &Sha256,
-                &Secp256k1Verify::default(),
+                &known_pubkeys,
                 header_size,
                 &ext_known_pubkeys,
-                &MldsaVerifier::default(),
             )? {
-                // If a header is present, add a second signature.
-                Some(mut header) => {
+                // If a header is present, add the next signatures.
+                Some(header) => {
                     match version {
                         Some(version) if header.version() != version.to_string() => {
                             return Err(Error::VersionMismatch {
@@ -306,47 +306,40 @@ where
                         }
                         _ => {}
                     }
-                    header.add_second_signature(&Secp256k1Sign::new(secret))?;
-                    let bin_size = header.bin_size() as usize;
-                    let trailer = cosign2::Trailer::parse(
-                        &input_buf[header_size + bin_size..],
-                        header.ext_sig_type()?,
-                    )?;
-                    (
-                        header,
-                        &input_buf[header_size..header_size + bin_size],
-                        trailer,
-                    )
+                    (header, input_buf.split_off(header_size))
                 }
-                // If no header is present, create and sign a new header.
+                // If no header is present, create one with room for the extended signatures.
                 None => {
-                    let header = cosign2::Header::sign_new(
-                        cosign2::SignConfig {
-                            magic: magic.ok_or(Error::MagicMissing)?,
-                            version: &version.ok_or(Error::VersionMissing)?.to_string(),
-                            timestamp: chrono::Utc::now().timestamp().try_into().expect("not 2106"),
-                            signer: if developer {
-                                cosign2::Signer::Developer
-                            } else {
-                                cosign2::Signer::Trusted
-                            },
-                            binary: &input_buf,
-                            header_size,
-                            ext_sig_type: ext_sig_type as u8,
-                        },
+                    let mut binary = input_buf;
+                    binary.resize(
+                        binary.len()
+                            + cosign2::ExtSigType::try_from(ext_sig_type as u8)?.trailer_size(),
+                        0,
+                    );
+                    let header = cosign2::Header::new_unsigned(
+                        magic.ok_or(Error::MagicMissing)?,
+                        &version.ok_or(Error::VersionMissing)?.to_string(),
+                        chrono::Utc::now().timestamp().try_into().expect("not 2106"),
+                        &binary,
                         &Sha256,
-                        &Secp256k1Sign::new(secret),
+                        header_size,
+                        ext_sig_type as u8,
                     )?;
-                    (header, input_buf.as_slice(), cosign2::Trailer::None)
+                    (header, binary)
                 }
             };
 
-            if let Some(ext_secret) = ext_secret {
-                let ext_pubkey = ext_pubkey.expect("checked when parsing the arguments");
-                header.add_extended_signature(
-                    &mut trailer,
-                    &Mldsa65Sign::new(&ext_secret, &ext_pubkey)?,
-                )?;
+            // The ECDSA digest covers the ML-DSA signatures, so they come first.
+            if let Some(ext_signer) = &ext_signer {
+                header.add_extended_signature(&mut binary, signer, ext_signer, &Sha256)?;
+            }
+            if let Some(secret) = secret {
+                let secp = Secp256k1Sign::new(secret);
+                if header.signature1() == [0; 64] && header.signature2() == [0; 64] {
+                    header.sign(signer, &secp)?;
+                } else {
+                    header.add_second_signature(&secp)?;
+                }
             }
 
             // Write the signed header and binary to output file.
@@ -358,18 +351,8 @@ where
                 .map_err(Error::WriteOutputFile)?;
             output
                 .file()
-                .write_all(binary)
+                .write_all(&binary)
                 .map_err(Error::WriteOutputFile)?;
-
-            // Write extended signature trailer if present
-            if trailer.size() > 0 {
-                let mut trailer_buf = vec![0; trailer.size()];
-                trailer.serialize(&mut trailer_buf)?;
-                output
-                    .file()
-                    .write_all(&trailer_buf)
-                    .map_err(Error::WriteOutputFile)?;
-            }
 
             // When working in-place, the output is actually first written to a temporary
             // file. To achieve the effect of in-place editing, the temporary
@@ -390,21 +373,49 @@ where
                 .file()
                 .read_to_end(&mut output_buf)
                 .map_err(Error::ReadOutputFile)?;
-            cosign2::Header::parse(
+            parse(
                 &output_buf,
                 &[header.magic()],
                 &known_pubkeys,
-                &Sha256,
-                &Secp256k1Verify::default(),
                 header_size,
                 &ext_known_pubkeys,
-                &MldsaVerifier::default(),
             )
             .map_err(Error::ParseOutputFile)?
             .ok_or(Error::ParseOutputFileNoHeader)?;
         }
     }
     Ok(())
+}
+
+/// Parses and verifies `data`, also between the two signing rounds, when only its ML-DSA
+/// signatures are present.
+fn parse(
+    data: &[u8],
+    magics: &[cosign2::Magic],
+    known_pubkeys: &[[u8; 33]],
+    header_size: usize,
+    ext_known_pubkeys: &[[u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES]],
+) -> Result<Option<cosign2::Header>, cosign2::Error> {
+    match cosign2::Header::parse(
+        data,
+        magics,
+        known_pubkeys,
+        &Sha256,
+        &Secp256k1Verify::default(),
+        header_size,
+        ext_known_pubkeys,
+        &MldsaVerifier::default(),
+    ) {
+        Err(cosign2::Error::HeaderWithNoSignature) => cosign2::Header::parse_ext_signed(
+            data,
+            magics,
+            header_size,
+            &Sha256,
+            ext_known_pubkeys,
+            &MldsaVerifier::default(),
+        ),
+        parsed => parsed,
+    }
 }
 
 /// The magic of the header `data` starts with, whatever its value, if that header
@@ -541,10 +552,24 @@ impl Mldsa65Sign {
         };
         let mut public_key_bytes = [0u8; cosign2::MLDSA65_PUBLIC_KEY_BYTES];
         public_key_bytes.copy_from_slice(pubkey);
-        Ok(Self {
+        let signer = Self {
             secret_key,
             public_key_bytes,
-        })
+        };
+
+        // The public key can't be derived from the secret key, so check that it verifies a
+        // signature from it.
+        let signature = cosign2::Mldsa65Sign::sign_mldsa65(&signer, [0; 32]);
+        let verification = cosign2::Mldsa65Verify::verify_mldsa65(
+            &MldsaVerifier::default(),
+            [0; 32],
+            &signature,
+            &signer.public_key_bytes,
+        );
+        if verification != VerificationResult::Valid {
+            return Err(Error::ExtKeyMismatch);
+        }
+        Ok(signer)
     }
 }
 
@@ -628,6 +653,7 @@ enum Error {
     Args(args::Error),
     Cosign2(cosign2::Error),
     CreateTempFile(std::io::Error),
+    ExtKeyMismatch,
     KeyMismatch,
     MagicMismatch {
         header: cosign2::Magic,
@@ -672,6 +698,9 @@ impl std::fmt::Display for Error {
             Error::Args(e) => write!(f, "{e}"),
             Error::Cosign2(e) => write!(f, "{e}"),
             Error::CreateTempFile(e) => write!(f, "failed to create temporary file: {e}"),
+            Error::ExtKeyMismatch => {
+                write!(f, "extended public key does not match extended secret key")
+            }
             Error::KeyMismatch => write!(f, "public key does not match secret key"),
             Error::MagicMismatch { header, expected } => {
                 write!(

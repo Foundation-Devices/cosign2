@@ -1,6 +1,7 @@
 use {
     self::input::Input,
     crate::ExitCode,
+    colored::Colorize,
     std::io::{Read, Write},
 };
 
@@ -234,8 +235,8 @@ fn dump_valid_header_one_signature_one_extended() {
     assert!(output.stdout.contains("Apr 09 2024"));
     // Prints version.
     assert!(output.stdout.contains("0.0.77"));
-    // Prints binary size.
-    assert!(output.stdout.contains("13 B (13)"));
+    // Prints binary size, trailer included.
+    assert!(output.stdout.contains("(10535)"));
     // Prints first pubkey in hex.
     assert!(output.stdout.contains(input::PUBKEY_1_HEX));
     // Prints first signature in hex.
@@ -299,8 +300,8 @@ fn dump_valid_header_two_signatures_two_extended() {
     assert!(output.stdout.contains("Apr 09 2024"));
     // Prints version.
     assert!(output.stdout.contains("0.0.77"));
-    // Prints binary size.
-    assert!(output.stdout.contains("13 B (13)"));
+    // Prints binary size, trailer included.
+    assert!(output.stdout.contains("(10535)"));
     // Prints first pubkey in hex.
     assert!(output.stdout.contains(input::PUBKEY_1_HEX));
     // Prints first signature in hex.
@@ -413,7 +414,7 @@ fn dump_invalid_changed_fields() {
     }
 }
 
-/// Dump header with the bin_size changed.
+/// Dump header with the bin_size changed, which the signatures cover.
 #[test]
 fn dump_invalid_header_invalid_bin_size() {
     let (file, _, _) = input::Params {
@@ -444,7 +445,7 @@ fn dump_invalid_header_invalid_bin_size() {
     ]);
     assert_eq!(output.exit_code, ExitCode(1));
     assert!(output.stdout.is_empty());
-    assert!(output.stderr.contains("invalid binary size"));
+    assert!(output.stderr.contains("invalid signature1"));
 }
 
 /// Dump header with the first pubkey changed.
@@ -679,24 +680,137 @@ fn sign_with_trusted_keys() {
     assert!(output.stderr.is_empty());
 }
 
-/// Sign an image with two trusted keys (i.e. not developer keys).
+/// Sign an image with extended signatures in two rounds: both ML-DSA signatures, then both
+/// ECDSA signatures, which cover them.
 #[test]
 fn sign_with_trusted_keys_and_extended() {
-    // Sign the image with the first key.
+    let input_file = create_file(b"Hello, world!");
+    let image = tempfile::NamedTempFile::new().unwrap();
+    let image_path = image.path().to_str().unwrap();
+    let ext_secret_1_pem = create_file(input::EXT_SECRET_1_PEM);
+    let ext_secret_2_pem = create_file(input::EXT_SECRET_2_PEM);
+
+    // The first ML-DSA signature creates the header.
+    let output = test([
+        "sign",
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_1_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_1_HEX,
+        "-i",
+        input_file.path().to_str().unwrap(),
+        "--header-size",
+        "1024",
+        "--binary-version",
+        "1.2.4-alpha1",
+        "--magic",
+        "TST1",
+        "-o",
+        image_path,
+    ]);
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stderr.is_empty());
+    let output = test([
+        "sign",
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_2_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_2_HEX,
+        "-i",
+        image_path,
+        "--header-size",
+        "1024",
+        "--in-place",
+    ]);
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stderr.is_empty());
+
+    let output = test(["dump", "-i", image_path, "--header-size", "1024"]);
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains("(10535)"));
+    assert!(output
+        .stdout
+        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
+    assert!(output.stderr.is_empty());
+
+    for secret in [input::SECRET_1_PEM, input::SECRET_2_PEM] {
+        let secret_pem = create_file(secret);
+        let output = test([
+            "sign",
+            "--secret",
+            secret_pem.path().to_str().unwrap(),
+            "-i",
+            image_path,
+            "--header-size",
+            "1024",
+            "--in-place",
+        ]);
+        assert_eq!(output.exit_code, ExitCode(0));
+        assert!(output.stderr.is_empty());
+    }
+
+    // Another ML-DSA signature would invalidate the ECDSA ones.
+    let rejected_file = tempfile::NamedTempFile::new().unwrap();
+    let output = test([
+        "sign",
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_1_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_1_HEX,
+        "-i",
+        image_path,
+        "--header-size",
+        "1024",
+        "-o",
+        rejected_file.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output.stderr.contains("header is already signed"));
+    let mut buf = Vec::new();
+    rejected_file.as_file().read_to_end(&mut buf).unwrap();
+    assert!(buf.is_empty());
+
+    let output = test(["dump", "-i", image_path, "--header-size", "1024"]);
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains("TST1 (54535431)"));
+    assert!(output.stdout.contains("1.2.4-alpha1"));
+    assert!(output.stdout.contains("(10535)"));
+    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output.stdout.contains(input::PUBKEY_2_HEX));
+    assert!(output.stdout.contains("ml-dsa-65"));
+    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
+    assert!(output.stderr.is_empty());
+}
+
+/// Sign both rounds at once with developer keys, as a development build does: each key fills
+/// the second slot of its kind.
+#[test]
+fn sign_with_developer_keys_and_extended() {
     let input_file = create_file(b"Hello, world!");
     let output_file = tempfile::NamedTempFile::new().unwrap();
     let secret_pem = create_file(input::SECRET_1_PEM);
     let ext_secret_pem = create_file(input::EXT_SECRET_1_PEM);
     let output = test([
         "sign",
+        "--developer",
         "--secret",
         secret_pem.path().to_str().unwrap(),
-        "--ext-pubkey",
-        input::EXT_PUBKEY_1_HEX,
         "--ext-sig-type",
         "ml-dsa-65",
         "--ext-secret",
         ext_secret_pem.path().to_str().unwrap(),
+        "--ext-pubkey",
+        input::EXT_PUBKEY_1_HEX,
         "-i",
         input_file.path().to_str().unwrap(),
         "--header-size",
@@ -708,9 +822,7 @@ fn sign_with_trusted_keys_and_extended() {
         "-o",
         output_file.path().to_str().unwrap(),
     ]);
-
     assert_eq!(output.exit_code, ExitCode(0));
-    assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
 
     let output = test([
@@ -720,29 +832,27 @@ fn sign_with_trusted_keys_and_extended() {
         "--header-size",
         "1024",
     ]);
-
     assert_eq!(output.exit_code, ExitCode(0));
-    assert!(output.stdout.contains("TST1 (54535431)"));
-    assert!(output.stdout.contains("1.2.4-alpha1"));
-    assert!(output.stdout.contains("13 B (13)"));
-    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output.stdout.contains("(10535)"));
     assert!(output
         .stdout
-        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
-    assert!(output.stdout.contains("ml-dsa-65"));
-    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
-    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
+        .contains(&format!("{:12} {}", "pubkey2".bold(), input::PUBKEY_1_HEX)));
+    assert!(output.stdout.contains(&format!(
+        "{:12} {}...",
+        "ext_pub2".bold(),
+        &input::EXT_PUBKEY_1_HEX[..24]
+    )));
     assert!(output.stderr.is_empty());
+}
 
-    // Sign the image with the second key. The magic is read from the existing
-    // header.
-    let secret_pem = create_file(input::SECRET_2_PEM);
-    let ext_secret_pem = create_file(input::EXT_SECRET_2_PEM);
-    let final_output_file = tempfile::NamedTempFile::new().unwrap();
+/// Attempt to sign with an extended public key that doesn't match the extended secret key.
+#[test]
+fn sign_ext_pubkey_mismatch() {
+    let input_file = create_file(b"Hello, world!");
+    let output_file = tempfile::NamedTempFile::new().unwrap();
+    let ext_secret_pem = create_file(input::EXT_SECRET_1_PEM);
     let output = test([
         "sign",
-        "--secret",
-        secret_pem.path().to_str().unwrap(),
         "--ext-sig-type",
         "ml-dsa-65",
         "--ext-secret",
@@ -750,42 +860,23 @@ fn sign_with_trusted_keys_and_extended() {
         "--ext-pubkey",
         input::EXT_PUBKEY_2_HEX,
         "-i",
-        output_file.path().to_str().unwrap(),
+        input_file.path().to_str().unwrap(),
         "--header-size",
         "1024",
+        "--binary-version",
+        "1.2.4-alpha1",
+        "--magic",
+        "TST1",
         "-o",
-        final_output_file.path().to_str().unwrap(),
+        output_file.path().to_str().unwrap(),
     ]);
-
-    assert_eq!(output.exit_code, ExitCode(0));
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-
-    let output = test([
-        "dump",
-        "-i",
-        final_output_file.path().to_str().unwrap(),
-        "--header-size",
-        "1024",
-    ]);
-
-    assert_eq!(output.exit_code, ExitCode(0));
-    assert!(output.stdout.contains("TST1 (54535431)"));
-    assert!(output.stdout.contains("1.2.4-alpha1"));
-    assert!(output.stdout.contains("13 B (13)"));
-    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
-    assert!(output.stdout.contains(input::PUBKEY_2_HEX));
-    assert!(!output
-        .stdout
-        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
-    assert!(!output
-        .stdout
-        .contains("0000000000000000000000000000000000000000000000000000000000000000"));
-    assert!(output.stdout.contains("ml-dsa-65"));
-    assert!(output.stdout.contains("ML-DSA65 extended signatures"));
-    assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));
-    assert!(output.stdout.contains(&input::EXT_PUBKEY_2_HEX[..24]));
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output
+        .stderr
+        .contains("extended public key does not match extended secret key"));
+    let mut buf = Vec::new();
+    output_file.as_file().read_to_end(&mut buf).unwrap();
+    assert!(buf.is_empty());
 }
 
 /// Sign an image with a trusted key loaded from config.
@@ -874,7 +965,8 @@ fn sign_with_trusted_key_from_config() {
     assert!(output.stderr.is_empty());
 }
 
-/// Sign an image with a trusted key loaded from config including extended.
+/// Sign an image between the two rounds with a config holding both keys: the ML-DSA signature
+/// goes in first, then the ECDSA one, which covers it.
 #[test]
 fn sign_with_trusted_key_from_config_include_extended() {
     let (input_file, _, _) = input::Params {
@@ -882,7 +974,7 @@ fn sign_with_trusted_key_from_config_include_extended() {
         timestamp: 1712660771,
         date: b"Apr 09 2024".to_vec(),
         version: b"0.0.77".to_vec(),
-        signature1: true,
+        signature1: false,
         signature2: false,
         ext_sig_type: 1,
         reserved: Default::default(),
@@ -948,15 +1040,8 @@ fn sign_with_trusted_key_from_config_include_extended() {
     assert_eq!(output.exit_code, ExitCode(0));
     assert!(output.stdout.contains("TST1 (54535431)"));
     assert!(output.stdout.contains("0.0.77"));
-    assert!(output.stdout.contains("13 B (13)"));
-    assert!(output.stdout.contains(input::PUBKEY_1_HEX));
+    assert!(output.stdout.contains("(10535)"));
     assert!(output.stdout.contains(input::PUBKEY_2_HEX));
-    assert!(!output
-        .stdout
-        .contains("000000000000000000000000000000000000000000000000000000000000000000"));
-    assert!(!output
-        .stdout
-        .contains("0000000000000000000000000000000000000000000000000000000000000000"));
     assert!(output.stdout.contains("ml-dsa-65"));
     assert!(output.stdout.contains("ML-DSA65 extended signatures"));
     assert!(output.stdout.contains(&input::EXT_PUBKEY_1_HEX[..24]));

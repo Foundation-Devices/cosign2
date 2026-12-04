@@ -129,7 +129,6 @@ fn developer_signing() {
             signer: Signer::Developer,
             binary: &binary[..],
             header_size: HEADER_SIZE,
-            ext_sig_type: 0,
         },
         &Sha256,
         &Secp256k1Sign(DEV_PUBKEY1),
@@ -206,7 +205,6 @@ fn trusted_signing() {
             signer: Signer::Trusted,
             binary: &binary[..],
             header_size: HEADER_SIZE,
-            ext_sig_type: 0,
         },
         &Sha256,
         &Secp256k1Sign(KNOWN_PUBKEY1),
@@ -344,7 +342,6 @@ fn date_format_examples() {
                 signer: Signer::Trusted,
                 binary: &binary[..],
                 header_size: HEADER_SIZE,
-                ext_sig_type: 0,
             },
             &Sha256,
             &Secp256k1Sign(KNOWN_PUBKEY1),
@@ -438,7 +435,6 @@ fn parse_unsigned_rejects_malformed_headers() {
             signer: Signer::Developer,
             binary: &binary[..],
             header_size: HEADER_SIZE,
-            ext_sig_type: 0,
         },
         &RealSha256,
         &Secp256k1Sign(DEV_PUBKEY1),
@@ -491,7 +487,6 @@ fn parse_ignores_headers_with_other_magics() {
             signer: Signer::Developer,
             binary: &binary[..],
             header_size: HEADER_SIZE,
-            ext_sig_type: 0,
         },
         &Sha256,
         &Secp256k1Sign(DEV_PUBKEY1),
@@ -525,91 +520,39 @@ fn parse_ignores_headers_with_other_magics() {
     ));
 }
 
-#[test]
 #[cfg(feature = "extended-signatures")]
-fn test_mldsa65_sign_implementation() {
-    // Test that the MLDSA65Sign implementation works correctly
-    let signer = Mldsa65Sign(MLDSA65_PUBKEY1);
-    let message = [0x42; 32];
+extern crate std;
+#[cfg(feature = "extended-signatures")]
+use std::{vec, vec::Vec};
 
-    // Test signing
-    let signature = crate::Mldsa65Sign::sign_mldsa65(&signer, message);
-    assert_eq!(signature.len(), MLDSA65_SIGNATURE_BYTES);
-    assert_eq!(signature, [0xCD; MLDSA65_SIGNATURE_BYTES]);
+/// ML-DSA verifier that only accepts signatures over one message.
+#[cfg(feature = "extended-signatures")]
+struct Mldsa65VerifyMsg([u8; 32]);
 
-    // Test pubkey retrieval
-    let pubkey = crate::Mldsa65Sign::pubkey(&signer);
-    assert_eq!(pubkey.len(), MLDSA65_PUBLIC_KEY_BYTES);
-    assert_eq!(pubkey, MLDSA65_PUBKEY1);
-
-    // Test verification with the corresponding verifier
-    let verifier = Mldsa65Verify;
-    let result = crate::Mldsa65Verify::verify_mldsa65(&verifier, message, &signature, &pubkey);
-    assert_eq!(result, VerificationResult::Valid);
+#[cfg(feature = "extended-signatures")]
+impl crate::Mldsa65Verify for Mldsa65VerifyMsg {
+    fn verify_mldsa65(
+        &self,
+        msg: [u8; 32],
+        _signature: &[u8; MLDSA65_SIGNATURE_BYTES],
+        _pubkey: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    ) -> VerificationResult {
+        if msg == self.0 {
+            VerificationResult::Valid
+        } else {
+            VerificationResult::Invalid
+        }
+    }
 }
 
-#[test]
 #[cfg(feature = "extended-signatures")]
-fn test_mldsa65_trailer() {
-    // Test Mldsa65Trailer creation and serialization
-    let mut trailer = Mldsa65Trailer::new();
-
-    // Set some test data
-    trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
-    trailer.ext_signature1 = [0xAB; MLDSA65_SIGNATURE_BYTES];
-    trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
-    trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-
-    // Test size calculation
-    let expected_size = MLDSA65_PUBLIC_KEY_BYTES * 2 + MLDSA65_SIGNATURE_BYTES * 2;
-    assert_eq!(Mldsa65Trailer::SIZE, expected_size);
-
-    // Test serialization
-    let mut buf = [0u8; 11000]; // Large enough buffer
-    trailer.serialize(&mut buf).unwrap();
-
-    // Test parsing
-    let parsed_trailer = Mldsa65Trailer::parse(&buf[..expected_size]).unwrap();
-    assert_eq!(trailer, parsed_trailer);
-
-    // Test with insufficient buffer
-    let result = Mldsa65Trailer::parse(&buf[..expected_size - 1]);
-    assert!(matches!(result, Err(Error::ExtSigTooLong)));
-}
-
-#[test]
-#[cfg(feature = "extended-signatures")]
-fn test_trailer_enum() {
-    // Test Trailer::None variant
-    let none_trailer = Trailer::None;
-    assert_eq!(none_trailer.ext_sig_type(), ExtSigType::None);
-    assert_eq!(none_trailer.size(), 0);
-
-    // Test serialization of None
-    let mut buf = [];
-    assert!(none_trailer.serialize(&mut buf).is_ok());
-
-    // Test parsing None
-    let parsed_none = Trailer::parse(&[], ExtSigType::None).unwrap();
-    assert_eq!(parsed_none, none_trailer);
-
-    // Test Trailer::MlDsa65 variant
-    let mut mldsa_trailer = Mldsa65Trailer::new();
-    mldsa_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
-    mldsa_trailer.ext_signature1 = [0xCD; MLDSA65_SIGNATURE_BYTES];
-    mldsa_trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
-    mldsa_trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-
-    let mldsa_trailer_enum = Trailer::MlDsa65(mldsa_trailer.clone());
-    assert_eq!(mldsa_trailer_enum.ext_sig_type(), ExtSigType::MlDsa65);
-    assert_eq!(mldsa_trailer_enum.size(), Mldsa65Trailer::SIZE);
-
-    // Test serialization and parsing of MlDsa65
-    let mut buf = [0u8; 11000];
-    mldsa_trailer_enum.serialize(&mut buf).unwrap();
-
-    let parsed_mldsa = Trailer::parse(&buf[..Mldsa65Trailer::SIZE], ExtSigType::MlDsa65).unwrap();
-    assert_eq!(parsed_mldsa, mldsa_trailer_enum);
+fn full_trailer() -> Mldsa65Trailer {
+    Mldsa65Trailer {
+        ext_pubkey1: MLDSA65_PUBKEY1,
+        ext_signature1: [0xCD; MLDSA65_SIGNATURE_BYTES],
+        ext_pubkey2: MLDSA65_PUBKEY2,
+        ext_signature2: [0xEF; MLDSA65_SIGNATURE_BYTES],
+    }
 }
 
 #[cfg(feature = "extended-signatures")]
@@ -619,152 +562,308 @@ fn serialized(trailer: &Mldsa65Trailer) -> [u8; Mldsa65Trailer::SIZE] {
     buf
 }
 
-#[test]
+/// A binary followed by an empty ML-DSA trailer, and the header created for it.
 #[cfg(feature = "extended-signatures")]
-fn test_trailer_verification() {
-    let hash = [0x42; 32];
-    let verifier = Mldsa65Verify;
+fn unsigned_ext_image(payload: &[u8], header_size: usize) -> (Header, Vec<u8>) {
+    let mut binary = payload.to_vec();
+    binary.resize(payload.len() + Mldsa65Trailer::SIZE, 0);
+    let header =
+        Header::new_unsigned(MAGIC, "1.2.3", 0, &binary, &RealSha256, header_size, 1).unwrap();
+    (header, binary)
+}
 
-    let mut mldsa_trailer = Mldsa65Trailer::new();
-    mldsa_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
-    mldsa_trailer.ext_signature1 = [0xCD; MLDSA65_SIGNATURE_BYTES];
-    mldsa_trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
-    mldsa_trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-    let buf = serialized(&mldsa_trailer);
-    let trailer = Mldsa65TrailerRef::parse(&buf).unwrap();
-
-    // Should succeed with mock verifier (always returns Valid)
-    assert!(trailer.verify_signatures(hash, &[], &verifier).is_ok());
-
-    // Test with known signers
-    let known_signers = [MLDSA65_PUBKEY1, MLDSA65_PUBKEY2];
-    assert!(trailer
-        .verify_signatures(hash, &known_signers, &verifier)
-        .is_ok());
-
-    // Test with empty signatures (should succeed)
-    let buf = serialized(&Mldsa65Trailer::new());
-    assert!(Mldsa65TrailerRef::parse(&buf)
-        .unwrap()
-        .verify_signatures(hash, &known_signers, &verifier)
-        .is_ok());
+#[cfg(feature = "extended-signatures")]
+fn serialize_image(header: &Header, binary: &[u8], header_size: usize) -> Vec<u8> {
+    let mut image = vec![0; header_size];
+    header.serialize(&mut image).unwrap();
+    image.extend_from_slice(binary);
+    image
 }
 
 #[test]
 #[cfg(feature = "extended-signatures")]
-fn test_trailer_validate_fields() {
+fn mldsa65_trailer_round_trip() {
+    let buf = serialized(&full_trailer());
+    assert_eq!(Mldsa65Trailer::parse(&buf).unwrap(), full_trailer());
+    assert!(matches!(
+        Mldsa65Trailer::parse(&buf[..Mldsa65Trailer::SIZE - 1]),
+        Err(Error::ExtSigTooLong)
+    ));
+}
+
+#[test]
+#[cfg(feature = "extended-signatures")]
+fn trailer_validate_fields() {
     let validate = |trailer: &Mldsa65Trailer| {
         Mldsa65TrailerRef::parse(&serialized(trailer))
             .unwrap()
             .validate_fields()
     };
-
-    // Test validation with valid MlDsa65 trailer (both signatures and pubkeys present)
-    let mut valid_trailer = Mldsa65Trailer::new();
-    valid_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
-    valid_trailer.ext_signature1 = [0xCD; MLDSA65_SIGNATURE_BYTES];
-    valid_trailer.ext_pubkey2 = MLDSA65_PUBKEY2;
-    valid_trailer.ext_signature2 = [0xEF; MLDSA65_SIGNATURE_BYTES];
-    assert!(validate(&valid_trailer).is_ok());
-
-    // Test validation with empty signatures and empty pubkeys (should succeed)
-    assert!(validate(&Mldsa65Trailer::new()).is_ok());
-
-    // Test validation error: signature1 empty but pubkey1 present
-    let mut invalid_trailer = Mldsa65Trailer::new();
-    invalid_trailer.ext_pubkey1 = MLDSA65_PUBKEY1;
+    assert!(validate(&full_trailer()).is_ok());
     assert!(matches!(
-        validate(&invalid_trailer),
-        Err(Error::InvalidExtPubkey1)
+        validate(&Mldsa65Trailer::new()),
+        Err(Error::HeaderWithNoExtSignature)
     ));
 
-    // Test validation error: signature2 empty but pubkey2 present
-    let mut invalid_trailer2 = Mldsa65Trailer::new();
-    invalid_trailer2.ext_pubkey2 = MLDSA65_PUBKEY2;
+    let mut trailer = full_trailer();
+    trailer.ext_signature1 = [0; MLDSA65_SIGNATURE_BYTES];
+    assert!(matches!(validate(&trailer), Err(Error::InvalidExtPubkey1)));
+    let mut trailer = full_trailer();
+    trailer.ext_signature2 = [0; MLDSA65_SIGNATURE_BYTES];
+    assert!(matches!(validate(&trailer), Err(Error::InvalidExtPubkey2)));
+}
+
+#[test]
+#[cfg(feature = "extended-signatures")]
+fn trailer_verification() {
+    let hash = [0x42; 32];
+    let verify = |trailer: &Mldsa65Trailer, known: &[[u8; MLDSA65_PUBLIC_KEY_BYTES]]| {
+        Mldsa65TrailerRef::parse(&serialized(trailer))
+            .unwrap()
+            .verify_signatures(hash, known, &Mldsa65VerifyMsg(hash))
+    };
+    assert!(verify(&full_trailer(), &[]).is_ok());
+    assert!(verify(&full_trailer(), &[MLDSA65_PUBKEY1, MLDSA65_PUBKEY2]).is_ok());
     assert!(matches!(
-        validate(&invalid_trailer2),
-        Err(Error::InvalidExtPubkey2)
+        verify(&full_trailer(), &[MLDSA65_PUBKEY2]),
+        Err(Error::UnknownExtPubkey1)
+    ));
+    assert!(matches!(
+        verify(&full_trailer(), &[MLDSA65_PUBKEY1]),
+        Err(Error::UnknownExtPubkey2)
+    ));
+
+    // A developer key signs the second slot alone, and is never a known key.
+    let mut developer = full_trailer();
+    developer.ext_pubkey1 = [0; MLDSA65_PUBLIC_KEY_BYTES];
+    developer.ext_signature1 = [0; MLDSA65_SIGNATURE_BYTES];
+    assert!(verify(&developer, &[MLDSA65_PUBKEY1]).is_ok());
+
+    assert!(matches!(
+        Mldsa65TrailerRef::parse(&serialized(&full_trailer()))
+            .unwrap()
+            .verify_signatures(hash, &[], &Mldsa65VerifyMsg([0; 32])),
+        Err(Error::InvalidExtSignature1)
     ));
 }
 
 #[test]
 #[cfg(feature = "extended-signatures")]
-fn test_add_extended_signature() {
-    // Test adding first signature
+fn trailer_slots() {
+    let msg = [0x42; 32];
     let mut trailer = Mldsa65Trailer::new();
-    let signer1 = Mldsa65Sign(MLDSA65_PUBKEY1);
-    let message = [0x42; 32];
-
-    // Add first signature
-    assert!(trailer.add_extended_signature(&signer1, message).is_ok());
+    trailer
+        .add_extended_signature(Signer::Trusted, &Mldsa65Sign(MLDSA65_PUBKEY1), msg)
+        .unwrap();
+    assert!(matches!(
+        trailer.add_extended_signature(Signer::Trusted, &Mldsa65Sign(MLDSA65_PUBKEY1), msg),
+        Err(Error::PubkeyAlreadyUsed)
+    ));
+    trailer
+        .add_extended_signature(Signer::Trusted, &Mldsa65Sign(MLDSA65_PUBKEY2), msg)
+        .unwrap();
     assert_eq!(trailer.ext_pubkey1, MLDSA65_PUBKEY1);
-    assert_eq!(trailer.ext_signature1, [0xCD; MLDSA65_SIGNATURE_BYTES]);
-    assert_eq!(trailer.ext_pubkey2, [0; MLDSA65_PUBLIC_KEY_BYTES]);
-    assert_eq!(trailer.ext_signature2, [0; MLDSA65_SIGNATURE_BYTES]);
-
-    // Test adding second signature
-    let signer2 = Mldsa65Sign(MLDSA65_PUBKEY2);
-    assert!(trailer.add_extended_signature(&signer2, message).is_ok());
-    assert_eq!(trailer.ext_pubkey1, MLDSA65_PUBKEY1);
-    assert_eq!(trailer.ext_signature1, [0xCD; MLDSA65_SIGNATURE_BYTES]);
     assert_eq!(trailer.ext_pubkey2, MLDSA65_PUBKEY2);
-    assert_eq!(trailer.ext_signature2, [0xCD; MLDSA65_SIGNATURE_BYTES]);
+    assert!(matches!(
+        trailer.add_extended_signature(
+            Signer::Trusted,
+            &Mldsa65Sign([0x55; MLDSA65_PUBLIC_KEY_BYTES]),
+            msg
+        ),
+        Err(Error::ExtSigSlotsFull)
+    ));
 
-    // Test adding third signature (should fail - slots full)
-    let signer3 = Mldsa65Sign([0x55; MLDSA65_PUBLIC_KEY_BYTES]);
-    let result = trailer.add_extended_signature(&signer3, message);
-    assert!(matches!(result, Err(Error::ExtSigSlotsFull)));
+    let mut trailer = Mldsa65Trailer::new();
+    trailer
+        .add_extended_signature(Signer::Developer, &Mldsa65Sign(MLDSA65_PUBKEY2), msg)
+        .unwrap();
+    assert!(is_zero(&trailer.ext_signature1));
+    assert_eq!(trailer.ext_pubkey2, MLDSA65_PUBKEY2);
+    assert!(matches!(
+        trailer.add_extended_signature(Signer::Developer, &Mldsa65Sign(MLDSA65_PUBKEY1), msg),
+        Err(Error::ExtSigSlotsFull)
+    ));
 
-    // Test with empty trailer (both slots should be available)
-    let mut empty_trailer = Mldsa65Trailer::new();
-    assert!(empty_trailer
-        .add_extended_signature(&signer1, message)
-        .is_ok());
-    assert!(empty_trailer
-        .add_extended_signature(&signer2, message)
-        .is_ok());
-    assert!(empty_trailer
-        .add_extended_signature(&signer3, message)
-        .is_err());
+    let mut trailer = Mldsa65Trailer::new();
+    trailer
+        .add_extended_signature(Signer::Trusted, &Mldsa65Sign(MLDSA65_PUBKEY1), msg)
+        .unwrap();
+    assert!(matches!(
+        trailer.add_extended_signature(Signer::Developer, &Mldsa65Sign(MLDSA65_PUBKEY2), msg),
+        Err(Error::ExtSigSlotsFull)
+    ));
 }
 
 #[test]
 #[cfg(feature = "extended-signatures")]
-fn test_trailer_add_extended_signature() {
-    // Test adding signature to None trailer (should convert to MlDsa65)
-    let mut trailer = Trailer::None;
-    let signer1 = Mldsa65Sign(MLDSA65_PUBKEY1);
-    let message = [0x42; 32];
+fn two_round_signing() {
+    const HEADER_SIZE: usize = 1024;
+    let payload = [0x01, 0x02, 0x03, 0x04];
+    let ext_signers = [MLDSA65_PUBKEY1, MLDSA65_PUBKEY2];
+    let (mut header, mut binary) = unsigned_ext_image(&payload, HEADER_SIZE);
+    let ext_digest = *header.ext_digest();
 
-    // First signature should convert None to MlDsa65
-    assert!(trailer.add_extended_signature(&signer1, message).is_ok());
-    assert!(matches!(trailer, Trailer::MlDsa65(_)));
-    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
-    assert_eq!(
-        trailer.ext_signature1(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
-    assert_eq!(trailer.ext_pubkey2(), Some([0; MLDSA65_PUBLIC_KEY_BYTES]));
-    assert_eq!(trailer.ext_signature2(), Some([0; MLDSA65_SIGNATURE_BYTES]));
+    header
+        .add_extended_signature(
+            &mut binary,
+            Signer::Trusted,
+            &Mldsa65Sign(MLDSA65_PUBKEY1),
+            &RealSha256,
+        )
+        .unwrap();
+    let digest = *header.digest();
+    header
+        .add_extended_signature(
+            &mut binary,
+            Signer::Trusted,
+            &Mldsa65Sign(MLDSA65_PUBKEY2),
+            &RealSha256,
+        )
+        .unwrap();
+    assert_eq!(*header.ext_digest(), ext_digest);
+    assert_ne!(*header.digest(), digest);
 
-    // Add second signature
-    let signer2 = Mldsa65Sign(MLDSA65_PUBKEY2);
-    assert!(trailer.add_extended_signature(&signer2, message).is_ok());
-    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
-    assert_eq!(
-        trailer.ext_signature1(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
-    assert_eq!(trailer.ext_pubkey2(), Some(MLDSA65_PUBKEY2));
-    assert_eq!(
-        trailer.ext_signature2(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
+    // Both digests use the construction of headers without extended signatures, which a verifier
+    // that predates them computes over the whole binary.
+    let image = serialize_image(&header, &binary, HEADER_SIZE);
+    let digest_for = |data: &[u8]| {
+        let bin_hash = crate::Sha256::hash(&RealSha256, data);
+        *Header::parse_unsigned(&image[..HEADER_SIZE], &[MAGIC], bin_hash, &RealSha256)
+            .unwrap()
+            .unwrap()
+            .digest()
+    };
+    assert_eq!(digest_for(&binary), *header.digest());
+    assert_eq!(digest_for(&payload), ext_digest);
 
-    // Third signature should fail
-    let signer3 = Mldsa65Sign([0x55; MLDSA65_PUBLIC_KEY_BYTES]);
-    let result = trailer.add_extended_signature(&signer3, message);
-    assert!(matches!(result, Err(Error::ExtSigSlotsFull)));
+    let verifier = Mldsa65VerifyMsg(ext_digest);
+    let parsed = Header::parse_ext_signed(
+        &image,
+        &[MAGIC],
+        HEADER_SIZE,
+        &RealSha256,
+        &ext_signers,
+        &verifier,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.digest(), header.digest());
+    assert!(matches!(
+        parse(&image, &[MAGIC], &[], &RealSha256, HEADER_SIZE),
+        Err(Error::HeaderWithNoSignature)
+    ));
+
+    header
+        .sign(Signer::Trusted, &Secp256k1Sign(KNOWN_PUBKEY1))
+        .unwrap();
+    header
+        .add_second_signature(&Secp256k1Sign(KNOWN_PUBKEY2))
+        .unwrap();
+    assert!(matches!(
+        header.add_extended_signature(
+            &mut binary,
+            Signer::Trusted,
+            &Mldsa65Sign(MLDSA65_PUBKEY1),
+            &RealSha256
+        ),
+        Err(Error::HeaderAlreadySigned)
+    ));
+
+    let image = serialize_image(&header, &binary, HEADER_SIZE);
+    let parse_with = |verifier: &Mldsa65VerifyMsg| {
+        Header::parse(
+            &image,
+            &[MAGIC],
+            &[KNOWN_PUBKEY1, KNOWN_PUBKEY2],
+            &RealSha256,
+            &Secp256k1Verify,
+            HEADER_SIZE,
+            &ext_signers,
+            verifier,
+        )
+    };
+    assert_eq!(
+        parse_with(&verifier).unwrap().unwrap().trust(),
+        Trust::FullyTrusted
+    );
+    assert!(matches!(
+        parse_with(&Mldsa65VerifyMsg(*header.digest())),
+        Err(Error::InvalidExtSignature1)
+    ));
+    assert!(matches!(
+        Header::parse_ext_signed(
+            &image,
+            &[MAGIC],
+            HEADER_SIZE,
+            &RealSha256,
+            &ext_signers,
+            &verifier
+        ),
+        Err(Error::HeaderAlreadySigned)
+    ));
+}
+
+#[test]
+#[cfg(feature = "extended-signatures")]
+fn developer_signs_both_rounds() {
+    const HEADER_SIZE: usize = 1024;
+    let (mut header, mut binary) = unsigned_ext_image(&[0x01, 0x02, 0x03, 0x04], HEADER_SIZE);
+    header
+        .add_extended_signature(
+            &mut binary,
+            Signer::Developer,
+            &Mldsa65Sign(MLDSA65_PUBKEY2),
+            &RealSha256,
+        )
+        .unwrap();
+    header
+        .sign(Signer::Developer, &Secp256k1Sign(DEV_PUBKEY1))
+        .unwrap();
+
+    let parsed = Header::parse(
+        &serialize_image(&header, &binary, HEADER_SIZE),
+        &[MAGIC],
+        &[KNOWN_PUBKEY1, KNOWN_PUBKEY2],
+        &RealSha256,
+        &Secp256k1Verify,
+        HEADER_SIZE,
+        &[MLDSA65_PUBKEY1],
+        &Mldsa65VerifyMsg(*header.ext_digest()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.trust(), Trust::ThirdParty);
+    assert_eq!(parsed.pubkey2(), DEV_PUBKEY1);
+}
+
+#[test]
+#[cfg(feature = "extended-signatures")]
+fn ext_image_needs_mldsa_signatures() {
+    const HEADER_SIZE: usize = 1024;
+    let (mut header, binary) = unsigned_ext_image(&[0x01, 0x02, 0x03, 0x04], HEADER_SIZE);
+    header
+        .sign(Signer::Trusted, &Secp256k1Sign(KNOWN_PUBKEY1))
+        .unwrap();
+    assert!(matches!(
+        parse(
+            &serialize_image(&header, &binary, HEADER_SIZE),
+            &[MAGIC],
+            &[],
+            &RealSha256,
+            HEADER_SIZE
+        ),
+        Err(Error::HeaderWithNoExtSignature)
+    ));
+
+    let short = [0; Mldsa65Trailer::SIZE - 1];
+    assert!(matches!(
+        Header::new_unsigned(MAGIC, "1.2.3", 0, &short, &RealSha256, HEADER_SIZE, 1),
+        Err(Error::ExtSigTooLong)
+    ));
+    assert!(matches!(
+        Header::new_unsigned(MAGIC, "1.2.3", 0, &short, &RealSha256, HEADER_SIZE, 2),
+        Err(Error::InvalidExtSigType)
+    ));
 }
 
 #[test]
@@ -777,60 +876,4 @@ fn test_ext_sig_type_display() {
         ExtSigType::MlDsa65
     );
     assert!("invalid".parse::<ExtSigType>().is_err());
-}
-
-#[test]
-#[cfg(feature = "extended-signatures")]
-fn test_header_add_extended_signature() {
-    let config = SignConfig {
-        magic: MAGIC,
-        timestamp: 1234567890,
-        version: "1.0.0",
-        binary: b"test binary for extended signatures",
-        header_size: 1024,
-        signer: Signer::Developer,
-        ext_sig_type: 1,
-    };
-
-    let header = Header::sign_new(config, &Sha256, &Secp256k1Sign(DEV_PUBKEY1)).unwrap();
-    let mut trailer = Trailer::None;
-
-    // Add first extended signature
-    let signer1 = Mldsa65Sign(MLDSA65_PUBKEY1);
-    assert!(header
-        .add_extended_signature(&mut trailer, &signer1)
-        .is_ok());
-
-    // Trailer should now be MlDsa65 with first signature
-    assert!(matches!(trailer, Trailer::MlDsa65(_)));
-    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
-    assert_eq!(
-        trailer.ext_signature1(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
-    assert_eq!(trailer.ext_pubkey2(), Some([0; MLDSA65_PUBLIC_KEY_BYTES]));
-    assert_eq!(trailer.ext_signature2(), Some([0; MLDSA65_SIGNATURE_BYTES]));
-
-    // Add second extended signature
-    let signer2 = Mldsa65Sign(MLDSA65_PUBKEY2);
-    assert!(header
-        .add_extended_signature(&mut trailer, &signer2)
-        .is_ok());
-
-    // Both signatures should be present
-    assert_eq!(trailer.ext_pubkey1(), Some(MLDSA65_PUBKEY1));
-    assert_eq!(
-        trailer.ext_signature1(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
-    assert_eq!(trailer.ext_pubkey2(), Some(MLDSA65_PUBKEY2));
-    assert_eq!(
-        trailer.ext_signature2(),
-        Some([0xCD; MLDSA65_SIGNATURE_BYTES])
-    );
-
-    // Third signature should fail
-    let signer3 = Mldsa65Sign([0x55; MLDSA65_PUBLIC_KEY_BYTES]);
-    let result = header.add_extended_signature(&mut trailer, &signer3);
-    assert!(matches!(result, Err(Error::ExtSigSlotsFull)));
 }

@@ -801,6 +801,9 @@ pub const EXT_SECRET_2_BYTES: &[u8] = &[
     71, 80, 220, 5, 106, 198, 38, 111, 221,
 ];
 
+/// Two ML-DSA-65 public keys and signatures.
+pub const TRAILER_SIZE: u32 = (1952 + 3309) * 2;
+
 #[derive(Debug, Clone)]
 pub struct Params {
     pub magic: bool,
@@ -851,7 +854,13 @@ impl Params {
             timestamp: self.timestamp.to_le_bytes(),
             date: self.date.as_slice().try_into().unwrap(),
             version: self.version.as_slice().try_into().unwrap(),
-            bin_size: self.bin_size.to_le_bytes(),
+            bin_size: (self.bin_size
+                + if self.ext_sig_type == 1 {
+                    TRAILER_SIZE
+                } else {
+                    0
+                })
+            .to_le_bytes(),
             pubkey1: if self.signature1 {
                 PUBKEY_1_BYTES
             } else {
@@ -938,15 +947,51 @@ impl Input {
             .chain_update([self.ext_sig_type])
             .chain_update(self.reserved)
             .finalize();
-        let bin_hash = Sha256::digest(&self.binary);
+        let digest = |bin_hash: &[u8]| {
+            let mut hash_buf = [0; 128];
+            hash_buf[0..32].copy_from_slice(&header_hash);
+            hash_buf[32..64].copy_from_slice(&reserved_hash);
+            hash_buf[64..96].copy_from_slice(bin_hash);
+            Sha256::digest(Sha256::digest(hash_buf))
+        };
 
-        hash_buf.fill(0);
-        hash_buf[0..32].copy_from_slice(&header_hash);
-        hash_buf[32..64].copy_from_slice(&reserved_hash);
-        hash_buf[64..96].copy_from_slice(&bin_hash);
-
-        let hash = Sha256::digest(hash_buf);
-        let hash = Sha256::digest(hash);
+        // ML-DSA signs the binary without the trailer, which then holds its signatures.
+        if self.ext_sig_type == 1 {
+            let ext_digest = digest(&Sha256::digest(&self.binary));
+            let slots = [
+                (
+                    &mut self.ext_pubkey1,
+                    &mut self.ext_signature1,
+                    EXT_SECRET_1_BYTES,
+                ),
+                (
+                    &mut self.ext_pubkey2,
+                    &mut self.ext_signature2,
+                    EXT_SECRET_2_BYTES,
+                ),
+            ];
+            for (pubkey, signature, secret) in slots {
+                if pubkey.is_empty() {
+                    *pubkey = vec![0; 1952];
+                    *signature = vec![0; 3309];
+                } else {
+                    let secret_key =
+                        pqcrypto_mldsa::mldsa65::SecretKey::from_bytes(secret).unwrap();
+                    *signature = pqcrypto_mldsa::mldsa65::detached_sign(&ext_digest, &secret_key)
+                        .as_bytes()
+                        .to_vec();
+                }
+            }
+        }
+        let hash = digest(
+            &Sha256::new()
+                .chain_update(&self.binary)
+                .chain_update(&self.ext_pubkey1)
+                .chain_update(&self.ext_signature1)
+                .chain_update(&self.ext_pubkey2)
+                .chain_update(&self.ext_signature2)
+                .finalize(),
+        );
 
         let secp = secp256k1::Secp256k1::new();
         if self.pubkey1 != [0; 33] {
@@ -960,28 +1005,6 @@ impl Input {
             let signature =
                 secp.sign_ecdsa(&secp256k1::Message::from_digest(hash.into()), &secret_key);
             self.signature2 = signature.serialize_compact();
-        }
-        if self.ext_pubkey1.is_empty() {
-            if !self.ext_pubkey2.is_empty() {
-                self.ext_pubkey1 = [0u8; 1952].to_vec();
-                self.ext_signature1 = [0u8; 3309].to_vec();
-            }
-        } else {
-            let secret_key =
-                pqcrypto_mldsa::mldsa65::SecretKey::from_bytes(EXT_SECRET_1_BYTES).unwrap();
-            let signature = pqcrypto_mldsa::mldsa65::detached_sign(hash.as_slice(), &secret_key);
-            self.ext_signature1 = signature.as_bytes().to_vec();
-        }
-        if self.ext_pubkey2.is_empty() {
-            if !self.ext_pubkey1.is_empty() {
-                self.ext_pubkey2 = [0u8; 1952].to_vec();
-                self.ext_signature2 = [0u8; 3309].to_vec();
-            }
-        } else {
-            let secret_key =
-                pqcrypto_mldsa::mldsa65::SecretKey::from_bytes(EXT_SECRET_2_BYTES).unwrap();
-            let signature = pqcrypto_mldsa::mldsa65::detached_sign(hash.as_slice(), &secret_key);
-            self.ext_signature2 = signature.as_bytes().to_vec();
         }
     }
 }

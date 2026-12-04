@@ -15,9 +15,17 @@ The library part is `#[no_std]` and intended to be used in bootloaders.
 The `extended-signatures` feature enables ML-DSA-65 post-quantum resistant signatures alongside standard ECDSA signatures. This provides:
 
 - **Post-quantum security**: ML-DSA-65 is resistant to quantum computer attacks
-- **Backward compatibility**: Standard ECDSA signatures remain for existing verification
+- **Backward compatibility**: the ML-DSA signatures sit in a trailer at the end of the binary,
+  counted in its size and covered by the ECDSA signatures, so verifiers that predate extended
+  signatures still accept the image on its ECDSA signatures
 - **Multiple signatures**: Up to 2 extended signatures per binary
 - **Flexible verification**: Can verify with any subset of known keys
+
+The header's `ext_sig_type` byte, at offset 240, says whether the binary ends with a trailer:
+0 for none, 1 for ML-DSA-65 (two public keys of 1952 bytes and two signatures of 3309 bytes,
+10,522 bytes in all). ML-DSA can't sign the ECDSA digest, which covers its own signatures, so it
+signs the same digest computed over the binary without its trailer. Signing therefore takes two
+rounds: every ML-DSA signature first, then the ECDSA signatures.
 
 To enable extended signatures, compile with:
 ```bash
@@ -159,6 +167,10 @@ fields and the binary hash.
 The known public keys are the verifier's list of release signers, given with `--known-pubkey`
 or `known_pubkeys`.
 
+The two ML-DSA slots follow the same rules, against the known extended public keys
+(`--ext-known-pubkey` or `ext_known_pubkeys`): a release key takes the first empty slot, a
+developer key the second slot alone.
+
 ## Configuration File
 
 To avoid repeating CLI flags whenever running the tool, the user can specify a config file.
@@ -264,8 +276,9 @@ cosign2 sign \
 
 ### Sign with Extended Signatures
 
-With `--ext-sig-type ml-dsa-65`, the tool adds an ML-DSA-65 signature next to the ECDSA one, using
-the `ext_secret` and `ext_pubkey` from the CLI or the configuration:
+With `--ext-sig-type ml-dsa-65`, the tool adds an ML-DSA-65 signature with the `ext_secret` and
+`ext_pubkey` from the CLI or the configuration, before the ECDSA one when a `secret` is given
+too. A single signer holding both keys signs both rounds in one run:
 
 ```bash
 cosign2 sign \
@@ -276,9 +289,19 @@ cosign2 sign \
     -o signed-with-ext-sigs.img
 ```
 
-The resulting binary will contain:
-- Standard ECDSA signatures (secp256k1)
-- Extended ML-DSA-65 signatures (up to 2 additional signatures)
+With two signers, each one first signs with their ML-DSA key alone, then with their ECDSA key
+alone. Between the rounds the image has no ECDSA signature, and `dump` still verifies it. An
+ML-DSA signature added after an ECDSA one would invalidate it, so it is refused.
+
+```bash
+# Round 1: the first signer creates the header, the second one adds their signature.
+cosign2 sign --ext-sig-type ml-dsa-65 --ext-secret ext-key.pem --ext-pubkey <hex> \
+    -i unsigned.img --magic ABC1 --binary-version 0.0.121 -o signed.img
+cosign2 sign --ext-sig-type ml-dsa-65 --ext-secret ext-key.pem --ext-pubkey <hex> \
+    -i signed.img --in-place
+# Round 2, by each signer.
+cosign2 sign --secret key.pem -i signed.img --in-place
+```
 
 ## Library
 
@@ -290,11 +313,14 @@ cosign2 = { git = "https://github.com/Foundation-Devices/cosign2.git", rev = "<c
 
 It has no default features:
 
-- `std`: enables `Header::parse_streaming`, which verifies a binary read in chunks.
+- `std`: enables `Header::parse_streaming`, which verifies a binary read in chunks. It checks the
+  ECDSA signatures only.
 - `semver`: requires the header version to be a semantic version.
-- `extended-signatures`: adds the ML-DSA-65 trailer after the binary (`Trailer`,
-  `Header::add_extended_signature`), verified by `Header::parse` when the header's
-  `ext_sig_type` asks for it.
+- `extended-signatures`: verifies the ML-DSA-65 trailer that ends the binary in `Header::parse`
+  when the header's `ext_sig_type` asks for it, against `Header::ext_digest`.
+  `Header::add_extended_signature` signs into the trailer, and `Header::parse_ext_signed` reads
+  an image between the two signing rounds. Verifiers can override `Sha256::hash_with_prefix` to
+  hash the binary once for both digests.
 
 The library does no cryptography itself: the caller implements the `Sha256`,
 `Sha256Streaming`, `Secp256k1Sign` and `Secp256k1Verify` traits, plus `Mldsa65Sign` and
@@ -306,10 +332,13 @@ The library does no cryptography itself: the caller implements the `Sha256`,
   rejects images made for other devices.
 - `Header::sign_new` builds and signs a header from a `SignConfig`; `Header::parse` verifies one against the known
   signers and reports its `Trust`.
-- For signers that never see the binary, `Header::new_unsigned` builds a header with both slots
-  empty. A signer holding that header and the binary hash recomputes its digest with
-  `Header::parse_unsigned` and signs `Header::digest`. `Header::insert_signature` adds each
-  signature, and `Header::serialize` writes the signed header.
+- `Header::new_unsigned` builds a header with both slots empty, which `Header::sign` signs, after
+  `Header::add_extended_signature` with extended signatures.
+- For signers that never see the binary, a signer holding the unsigned header and the binary
+  hash recomputes its digest with `Header::parse_unsigned` and signs `Header::digest`. With
+  extended signatures, the hash of the binary without its trailer gives the digest ML-DSA signs.
+  `Header::insert_signature` adds each signature, and `Header::serialize` writes the signed
+  header.
 
 ## License
 

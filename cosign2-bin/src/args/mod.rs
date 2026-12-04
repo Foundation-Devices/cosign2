@@ -20,7 +20,7 @@ pub enum Args {
     /// Sign a binary file.
     Sign {
         pubkey: Option<secp256k1::PublicKey>,
-        secret: secp256k1::SecretKey,
+        secret: Option<secp256k1::SecretKey>,
         ext_pubkey: Option<Vec<u8>>,
         ext_secret: Option<Zeroizing<Vec<u8>>>,
         input: PathBuf,
@@ -168,26 +168,31 @@ where
                 })
                 .transpose()?;
             let pem = match secret_path {
-                Some(path) => Zeroizing::new(std::fs::read(path).map_err(Error::ReadPemFile)?),
+                Some(path) => Some(Zeroizing::new(
+                    std::fs::read(path).map_err(Error::ReadPemFile)?,
+                )),
                 None if secret_stdin => {
                     let mut pem = Zeroizing::new(Vec::new());
                     std::io::stdin()
                         .read_to_end(&mut pem)
                         .map_err(Error::ReadPemFile)?;
-                    pem
+                    Some(pem)
                 }
-                None => return Err(Error::SecretMissing),
+                None => None,
             };
-            let key = pem::parse(&pem)?;
-            if key.tag() != "EC PRIVATE KEY" {
-                return Err(Error::InvalidPemTag(key.tag().to_string()));
-            }
-            let der = Zeroizing::new(key.into_contents());
-            let secret = sec1::EcPrivateKey::from_der(&der)
-                .map_err(Error::ParseDerContent)?
-                .private_key;
-            let secret =
-                secp256k1::SecretKey::from_slice(secret).map_err(Error::InvalidSecretKey)?;
+            let secret = pem
+                .map(|pem| {
+                    let key = pem::parse(&pem)?;
+                    if key.tag() != "EC PRIVATE KEY" {
+                        return Err(Error::InvalidPemTag(key.tag().to_string()));
+                    }
+                    let der = Zeroizing::new(key.into_contents());
+                    let secret = sec1::EcPrivateKey::from_der(&der)
+                        .map_err(Error::ParseDerContent)?
+                        .private_key;
+                    secp256k1::SecretKey::from_slice(secret).map_err(Error::InvalidSecretKey)
+                })
+                .transpose()?;
             let ext_pubkey = ext_pubkey
                 .map(|p| hex::decode(p).map_err(|_| Error::InvalidExtPubkeyHex))
                 .transpose()?;
@@ -228,6 +233,10 @@ where
                     Some(Zeroizing::new(pki.private_key[start..].to_vec()))
                 }
             };
+            // An ML-DSA key alone signs the first round of an image with extended signatures.
+            if secret.is_none() && ext_secret.is_none() {
+                return Err(Error::SecretMissing);
+            }
             if in_place && output.is_some() {
                 return Err(Error::InPlaceAndOutputSpecified);
             }
