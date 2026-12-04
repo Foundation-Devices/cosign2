@@ -11,10 +11,13 @@ path = "src/main.rs"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
-cosign2 = { path = "../cosign2", features = ["semver"] }
+cosign2 = { path = "../cosign2", features = ["semver", "extended-signatures"] }
 hex = "0.4"
 humansize = "2.1"
 pem = "3.0"
+pkcs8 = "0.10"
+pqcrypto-mldsa = { version = "0.1", default-features = false }
+pqcrypto-traits = { version = "0.3", default-features = false }
 sec1 = "0.7"
 secp256k1 = "0.29"
 semver = "1.0"
