@@ -1,6 +1,7 @@
 use {
     self::input::Input,
     crate::ExitCode,
+    colored::Colorize,
     std::io::{Read, Write},
 };
 
@@ -1473,11 +1474,157 @@ fn config_with_target_key() {
     assert!(output.stderr.contains("unknown field `target`"));
 }
 
-fn test<const N: usize>(args: [&str; N]) -> Output {
+/// Sign `input` into `output` with ECDSA key `secret` and ML-DSA key `ext`, in the same run.
+fn sign_mldsa(
+    dir: &std::path::Path,
+    secret: &[u8],
+    (ext_secret, ext_pubkey): (&[u8], &str),
+    input: &str,
+    output: &str,
+    developer: bool,
+) -> Output {
+    let secret_pem = dir.join("secret.pem");
+    std::fs::write(&secret_pem, secret).unwrap();
+    let ext_secret_pem = dir.join("ext_secret.pem");
+    std::fs::write(&ext_secret_pem, ext_secret).unwrap();
+    let input = dir.join(input);
+    let output = dir.join(output);
+    let mut args = vec![
+        "sign",
+        "--secret",
+        secret_pem.to_str().unwrap(),
+        "--ext-sig-type",
+        "ml-dsa-65",
+        "--ext-secret",
+        ext_secret_pem.to_str().unwrap(),
+        "--ext-pubkey",
+        ext_pubkey,
+        "-i",
+        input.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--header-size",
+        "1024",
+        "--binary-version",
+        "1.2.4",
+        "--magic",
+        "TST1",
+    ];
+    if developer {
+        args.push("--developer");
+    }
+    test(args)
+}
+
+fn dump(path: &std::path::Path) -> Output {
+    test([
+        "dump",
+        "-i",
+        path.to_str().unwrap(),
+        "--header-size",
+        "1024",
+    ])
+}
+
+fn mldsa_line(label: &str, pubkey_hex: &str) -> String {
+    format!("{:10} {}...", label.bold(), &pubkey_hex[..64])
+}
+
+const NO_MLDSA_PUBKEY: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[test]
+fn sign_trusted_keys_with_mldsa() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
+    let ext1 = (input::EXT_SECRET_1_PEM, input::EXT_PUBKEY_1_HEX);
+    let ext2 = (input::EXT_SECRET_2_PEM, input::EXT_PUBKEY_2_HEX);
+    let output = sign_mldsa(dir.path(), input::SECRET_1_PEM, ext1, "in", "one", false);
+    assert_eq!(output.exit_code, ExitCode(0));
+    let output = sign_mldsa(dir.path(), input::SECRET_2_PEM, ext2, "one", "two", false);
+    assert_eq!(output.exit_code, ExitCode(0));
+
+    // The signed file is the ECDSA-signed file, with nothing appended.
+    let signed = std::fs::read(dir.path().join("two")).unwrap();
+    assert_eq!(signed.len(), 1024 + 13);
+    let output = dump(&dir.path().join("two"));
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output.stdout.contains(input::PUBKEY_2_HEX));
+    assert!(output
+        .stdout
+        .contains(&mldsa_line("mldsa_pub1", input::EXT_PUBKEY_1_HEX)));
+    assert!(output
+        .stdout
+        .contains(&mldsa_line("mldsa_pub2", input::EXT_PUBKEY_2_HEX)));
+}
+
+#[test]
+fn sign_developer_key_with_mldsa() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
+    let ext1 = (input::EXT_SECRET_1_PEM, input::EXT_PUBKEY_1_HEX);
+    let output = sign_mldsa(dir.path(), input::SECRET_1_PEM, ext1, "in", "out", true);
+    assert_eq!(output.exit_code, ExitCode(0));
+
+    let output = dump(&dir.path().join("out"));
+    assert_eq!(output.exit_code, ExitCode(0));
+    assert!(output
+        .stdout
+        .contains(&mldsa_line("mldsa_pub1", NO_MLDSA_PUBKEY)));
+    assert!(output
+        .stdout
+        .contains(&mldsa_line("mldsa_pub2", input::EXT_PUBKEY_1_HEX)));
+}
+
+#[test]
+fn dump_rejects_mldsa_signature_of_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
+    let ext1 = (input::EXT_SECRET_1_PEM, input::EXT_PUBKEY_1_HEX);
+    let output = sign_mldsa(dir.path(), input::SECRET_1_PEM, ext1, "in", "out", true);
+    assert_eq!(output.exit_code, ExitCode(0));
+    std::fs::write(dir.path().join("other"), b"Hello, world?").unwrap();
+    let output = sign_mldsa(
+        dir.path(),
+        input::SECRET_1_PEM,
+        ext1,
+        "other",
+        "other",
+        true,
+    );
+    assert_eq!(output.exit_code, ExitCode(0));
+    std::fs::copy(dir.path().join("other.mldsa"), dir.path().join("out.mldsa")).unwrap();
+
+    let output = dump(&dir.path().join("out"));
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output.stderr.contains("invalid ML-DSA signature2"));
+}
+
+#[test]
+fn sign_ext_pubkey_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
+    let mismatched = (input::EXT_SECRET_1_PEM, input::EXT_PUBKEY_2_HEX);
+    let output = sign_mldsa(
+        dir.path(),
+        input::SECRET_1_PEM,
+        mismatched,
+        "in",
+        "out",
+        false,
+    );
+    assert_eq!(output.exit_code, ExitCode(1));
+    assert!(output
+        .stderr
+        .contains("extended public key does not match extended secret key"));
+    assert!(!dir.path().join("out.mldsa").exists());
+}
+
+fn test<'a>(args: impl AsRef<[&'a str]>) -> Output {
+    let args = args.as_ref();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let exit_code = crate::main_args(
-        std::iter::once("cosign2").chain(args),
+        std::iter::once("cosign2").chain(args.iter().copied()),
         &mut stdout,
         &mut stderr,
     );
