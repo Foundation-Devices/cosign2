@@ -9,6 +9,15 @@ pub struct Config {
     pub secret: Option<PathBuf>,
     pub known_pubkeys: Option<Vec<String>>,
     pub magic: Option<String>,
+    pub lms: Option<LmsConfig>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LmsConfig {
+    pub pubkey: Option<String>,
+    pub secret: Option<PathBuf>,
+    pub known_pubkeys: Option<Vec<String>>,
 }
 
 impl Config {

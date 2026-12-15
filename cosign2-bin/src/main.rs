@@ -1,12 +1,14 @@
 use {
     colored::Colorize,
-    cosign2::VerificationResult,
+    cosign2::{lms, VerificationResult},
     sha2::Digest,
     std::{
         ffi::OsString,
         io::{Read, Seek, Write},
         path::{Path, PathBuf},
     },
+    zerocopy::{FromZeros, IntoBytes},
+    zeroize::{Zeroize, Zeroizing},
 };
 
 mod args;
@@ -60,7 +62,7 @@ where
             header_size,
         } => {
             let mut input_buf = Vec::new();
-            std::fs::File::open(input)
+            std::fs::File::open(&input)
                 .map_err(Error::OpenInputFile)?
                 .read_to_end(&mut input_buf)
                 .map_err(Error::ReadInputFile)?;
@@ -146,11 +148,27 @@ where
                         hex::encode(&signature2[32..]),
                     )
                     .map_err(Error::Stdout)?;
+                    if let Some(data) = read_sig_file(&input)? {
+                        let (sig_file, _) =
+                            lms::SigFile::parse(&data, *header.digest(), &[], &Sha256)?;
+                        for (label, pubkey) in [
+                            ("lms_pub1", sig_file.pubkey1()),
+                            ("lms_pub2", sig_file.pubkey2()),
+                        ] {
+                            let pubkey = hex::encode(pubkey.as_bytes());
+                            writeln!(&mut stdout, "{:10} {pubkey}", label.bold())
+                                .map_err(Error::Stdout)?;
+                        }
+                    }
                 }
                 None => {
                     writeln!(&mut stdout, "{}", "no header found".bold()).map_err(Error::Stdout)?
                 }
             }
+        }
+        args::Args::LmsKeygen { secret } => {
+            let pubkey = LmsKey::generate(&secret)?;
+            writeln!(&mut stdout, "{}", hex::encode(pubkey.as_bytes())).map_err(Error::Stdout)?;
         }
         args::Args::Sign {
             pubkey: expected_pubkey,
@@ -160,6 +178,7 @@ where
             version,
             magic,
             known_pubkeys,
+            ext,
             developer,
             header_size,
         } => {
@@ -176,6 +195,26 @@ where
 
             let known_pubkeys: Vec<_> = known_pubkeys.into_iter().map(|k| k.serialize()).collect();
 
+            let mut lms = ext
+                .map(|ext| match ext {
+                    args::ExtSig::Lms {
+                        secret,
+                        pubkey: expected_pubkey,
+                        known_pubkeys,
+                    } => {
+                        let key = LmsKey::open(&secret)?;
+                        let pubkey = key.key.public_key();
+                        if expected_pubkey.is_some_and(|expected| expected != pubkey) {
+                            return Err(Error::LmsKeyMismatch);
+                        }
+                        if !known_pubkeys.is_empty() && !known_pubkeys.contains(&pubkey) {
+                            return Err(Error::UnknownSigner);
+                        }
+                        Ok((key, known_pubkeys))
+                    }
+                })
+                .transpose()?;
+
             let mut input_options = std::fs::OpenOptions::new();
             input_options.read(true);
             if let args::Output::InPlace = output {
@@ -185,6 +224,10 @@ where
             let mut input = input_options
                 .open(&input_path)
                 .map_err(Error::OpenInputFile)?;
+            let sig_path = sig_file_path(match &output {
+                args::Output::InPlace => &input_path,
+                args::Output::File(path) => path,
+            });
             let output = match output {
                 args::Output::InPlace => OutputFile::InPlace(
                     // When working in-place, first write to a temporary file. The temporary
@@ -222,7 +265,7 @@ where
             }
             let magic = magic.or(existing_magic);
 
-            let (header, binary) = match cosign2::Header::parse(
+            let (header, binary, second_signature) = match cosign2::Header::parse(
                 &input_buf,
                 magic.as_slice(),
                 known_pubkeys.as_slice(),
@@ -242,7 +285,7 @@ where
                         _ => {}
                     }
                     header.add_second_signature(&Secp256k1Sign::new(secret))?;
-                    (header, &input_buf[header_size..])
+                    (header, &input_buf[header_size..], true)
                 }
                 // If no header is present, create and sign a new header.
                 None => {
@@ -250,19 +293,30 @@ where
                         magic.ok_or(Error::MagicMissing)?,
                         &version.ok_or(Error::VersionMissing)?.to_string(),
                         chrono::Utc::now().timestamp().try_into().expect("not 2106"),
-                        if developer {
-                            cosign2::Signer::Developer
-                        } else {
-                            cosign2::Signer::Trusted
-                        },
+                        signer(developer),
                         &input_buf,
                         &Sha256,
                         &Secp256k1Sign::new(secret),
                         header_size,
                     )?;
-                    (header, input_buf.as_slice())
+                    (header, input_buf.as_slice(), false)
                 }
             };
+
+            if let Some((lms_key, known_pubkeys)) = &mut lms {
+                let digest = *header.digest();
+                let (mut sig_file, signer) = if second_signature {
+                    let data = read_sig_file(&input_path)?.ok_or(Error::SigFileMissing)?;
+                    let (sig_file, _) = lms::SigFile::parse(&data, digest, known_pubkeys, &Sha256)?;
+                    (sig_file.clone(), cosign2::Signer::Trusted)
+                } else {
+                    // A new header has a new digest, so any older signature file is stale.
+                    (lms::SigFile::default(), signer(developer))
+                };
+                let pubkey = lms_key.key.public_key();
+                sig_file.add_signature(signer, pubkey, || lms_key.sign(digest))?;
+                std::fs::write(&sig_path, sig_file.as_bytes()).map_err(Error::WriteSigFile)?;
+            }
 
             // Write the signed header and binary to output file.
             let mut header_buf = vec![0; header_size];
@@ -308,6 +362,112 @@ where
         }
     }
     Ok(())
+}
+
+fn signer(developer: bool) -> cosign2::Signer {
+    if developer {
+        cosign2::Signer::Developer
+    } else {
+        cosign2::Signer::Trusted
+    }
+}
+
+fn sig_file_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(lms::FILE_EXTENSION);
+    name.into()
+}
+
+/// The signature file next to `path`, if there is one.
+fn read_sig_file(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(sig_file_path(path)) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::ReadSigFile(e)),
+    }
+}
+
+/// An LMS secret key file from `lms-keygen`, the bytes of an [`lms::PrivateKey`].
+struct LmsKey {
+    // Locked until dropped, so that two runs never sign with the same one-time key.
+    file: std::fs::File,
+    key: Box<lms::PrivateKey>,
+}
+
+impl LmsKey {
+    fn generate(path: &Path) -> Result<lms::PublicKey, Error> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path).map_err(Error::LmsSecretFile)?;
+        let mut key = Self {
+            file,
+            key: lms::PrivateKey::new_box_zeroed().expect("allocate an LMS key"),
+        };
+        let mut id = [0; 16];
+        let mut seed = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut id).expect("OS random number generator");
+        getrandom::fill(&mut *seed).expect("OS random number generator");
+        key.key.generate(id, *seed, &Sha256);
+        key.save()?;
+        Ok(key.key.public_key())
+    }
+
+    fn open(path: &Path) -> Result<Self, Error> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(Error::LmsSecretFile)?;
+        file.lock().map_err(Error::LmsSecretFile)?;
+        let size = file.metadata().map_err(Error::LmsSecretFile)?.len();
+        if size != size_of::<lms::PrivateKey>() as u64 {
+            return Err(Error::InvalidLmsSecret);
+        }
+        let mut key = Self {
+            file,
+            key: lms::PrivateKey::new_box_zeroed().expect("allocate an LMS key"),
+        };
+        key.file
+            .read_exact(key.key.as_mut_bytes())
+            .map_err(Error::LmsSecretFile)?;
+        Ok(key)
+    }
+
+    /// Sign `msg` with the next one-time key, saving the key's new state before returning the
+    /// signature.
+    fn sign(&mut self, msg: [u8; 32]) -> Result<lms::Signature, Error> {
+        let mut c = [0; 32];
+        getrandom::fill(&mut c).expect("OS random number generator");
+        let signature = self
+            .key
+            .sign(msg, c, &Sha256)
+            .ok_or(Error::LmsKeyExhausted)?;
+        self.save()?;
+        // A corrupted key file signs with a tree that no longer matches its public key.
+        if lms::verify_lms(msg, &signature, &self.key.public_key(), &Sha256)
+            != VerificationResult::Valid
+        {
+            return Err(Error::InvalidLmsSecret);
+        }
+        Ok(signature)
+    }
+
+    fn save(&mut self) -> Result<(), Error> {
+        self.file
+            .seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| self.file.write_all(self.key.as_bytes()))
+            .and_then(|()| self.file.sync_data())
+            .map_err(Error::LmsSecretFile)
+    }
+}
+
+impl Drop for LmsKey {
+    fn drop(&mut self) {
+        self.key.as_mut_bytes().zeroize();
+    }
 }
 
 /// The magic of the header `data` starts with, whatever its value, if that header
@@ -453,7 +613,12 @@ enum Error {
     Args(args::Error),
     Cosign2(cosign2::Error),
     CreateTempFile(std::io::Error),
+    InvalidLmsSecret,
     KeyMismatch,
+    Lms(lms::Error),
+    LmsKeyExhausted,
+    LmsKeyMismatch,
+    LmsSecretFile(std::io::Error),
     MagicMismatch {
         header: cosign2::Magic,
         expected: cosign2::Magic,
@@ -466,7 +631,9 @@ enum Error {
     ParseOutputFileNoHeader,
     ReadInputFile(std::io::Error),
     ReadOutputFile(std::io::Error),
+    ReadSigFile(std::io::Error),
     SeekOutputFile(std::io::Error),
+    SigFileMissing,
     Stdout(std::io::Error),
     UnknownSigner,
     VersionMismatch {
@@ -475,6 +642,7 @@ enum Error {
     },
     VersionMissing,
     WriteOutputFile(std::io::Error),
+    WriteSigFile(std::io::Error),
 }
 
 impl From<args::Error> for Error {
@@ -489,13 +657,24 @@ impl From<cosign2::Error> for Error {
     }
 }
 
+impl From<lms::Error> for Error {
+    fn from(e: lms::Error) -> Self {
+        Error::Lms(e)
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Error::Args(e) => write!(f, "{e}"),
             Error::Cosign2(e) => write!(f, "{e}"),
             Error::CreateTempFile(e) => write!(f, "failed to create temporary file: {e}"),
+            Error::InvalidLmsSecret => write!(f, "invalid LMS secret key file"),
             Error::KeyMismatch => write!(f, "public key does not match secret key"),
+            Error::Lms(e) => write!(f, "{e}"),
+            Error::LmsKeyExhausted => write!(f, "LMS secret key has no one-time key left"),
+            Error::LmsKeyMismatch => write!(f, "LMS public key does not match LMS secret key"),
+            Error::LmsSecretFile(e) => write!(f, "failed to access LMS secret key: {e}"),
             Error::MagicMismatch { header, expected } => {
                 write!(
                     f,
@@ -528,7 +707,14 @@ impl std::fmt::Display for Error {
             }
             Error::ReadInputFile(e) => write!(f, "failed to read input file: {e}"),
             Error::ReadOutputFile(e) => write!(f, "failed to read output file: {e}"),
+            Error::ReadSigFile(e) => write!(f, "failed to read signature file: {e}"),
             Error::SeekOutputFile(e) => write!(f, "failed to seek output file: {e}"),
+            Error::SigFileMissing => {
+                write!(
+                    f,
+                    "signature file missing next to the input file, which has a first signature"
+                )
+            }
             Error::Stdout(e) => write!(f, "failed to write to stdout: {e}"),
             Error::UnknownSigner => write!(f, "signing key is not in known pubkeys list"),
             Error::VersionMismatch { header, expected } => {
@@ -545,6 +731,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::WriteOutputFile(e) => write!(f, "failed to write to output file: {e}"),
+            Error::WriteSigFile(e) => write!(f, "failed to write signature file: {e}"),
         }
     }
 }

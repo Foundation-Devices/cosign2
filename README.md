@@ -42,9 +42,10 @@ The following commands are supported:
 Usage: cosign2 <COMMAND>
 
 Commands:
-  dump  Dump the header contents to stdout
-  sign  Sign a binary file
-  help  Print this message or the help of the given subcommand(s)
+  dump        Dump the header contents to stdout
+  lms-keygen  Generate an LMS key for extended signatures and print its public key in hex
+  sign        Sign a binary file
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -70,7 +71,11 @@ The sign command is used to sign the binary:
 ```
 Sign a binary file
 
-Usage: cosign2 sign [OPTIONS] --input <INPUT>
+Usage: cosign2 sign [OPTIONS] --input <INPUT> [COMMAND]
+
+Commands:
+  lms   Also sign with an LMS key
+  help  Print this message or the help of the given subcommand(s)
 
 Options:
       --pubkey <PUBKEY>
@@ -130,6 +135,27 @@ fields and the binary hash.
 The known public keys are the verifier's list of release signers, given with `--known-pubkey`
 or `known_pubkeys`.
 
+## LMS Signatures
+
+With the `lms` subcommand, each signer also signs the header digest with an LMS key
+(RFC 8554, `LMS_SHA256_M32_H15` with `LMOTS_SHA256_N32_W4`), into `<output>.sig` next to the
+signed file. That file has the same two slots and rules as the header, and `dump` verifies it
+when it is present.
+
+```
+Usage: cosign2 sign --input <INPUT> lms [OPTIONS]
+
+Options:
+      --pubkey <PUBKEY>              The LMS public key in hex, verified against the LMS secret key to avoid accidental signing
+      --secret <SECRET>              Path to the LMS secret key from `lms-keygen`
+      --known-pubkey <KNOWN_PUBKEY>  Known LMS public keys to accept signatures from, separated by commas
+  -h, --help                         Print help
+```
+
+`cosign2 lms-keygen --secret <path>` writes a new key and prints its public key. An LMS key
+signs 32768 times, each with a one-time key that must never be used twice: signing advances
+the key file in place, under a lock. Never copy the key file, nor restore it from a backup.
+
 ## Configuration File
 
 To avoid repeating CLI flags whenever running the tool, the user can specify a config file.
@@ -145,6 +171,11 @@ known_pubkeys = [
     "03cb8e4219d3c8f269ab2ed3acb71a4b1722c76a0c348ea11fa79b4639bef45094",
 ]
 magic = "ABC1"
+
+# Used only when the `lms` subcommand asks for an LMS signature.
+[lms]
+pubkey = "00000007000000033d8b2035a0be68723ae82c31f9586af9b6e3aebe77847c5832eafbbd445ee66a28b4f7dcd3d693d98c415410074ca5f3"
+secret = "/absolute/path/to/lms.key" # NOTE: the path must be absolute
 ```
 
 All the fields are optional, and an unknown field is an error. Specifying the same argument
@@ -226,6 +257,7 @@ It has no default features:
 
 - `std`: enables `Header::parse_streaming`, which verifies a binary read in chunks.
 - `semver`: requires the header version to be a semantic version.
+- `lms`: enables the `lms` module, for LMS signature files.
 
 The library does no cryptography itself: the caller implements the `Sha256`,
 `Sha256Streaming`, `Secp256k1Sign` and `Secp256k1Verify` traits.
@@ -240,6 +272,8 @@ The library does no cryptography itself: the caller implements the `Sha256`,
   empty. A signer holding that header and the binary hash recomputes its digest with
   `Header::parse_unsigned` and signs `Header::digest`. `Header::insert_signature` adds each
   signature, and `Header::serialize` writes the signed header.
+- `lms::SigFile::parse` verifies an LMS signature file over `Header::digest` against the known
+  LMS signers, and reports its `Trust` the way `Header::parse` does.
 
 ## License
 

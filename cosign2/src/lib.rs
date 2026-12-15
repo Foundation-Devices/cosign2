@@ -7,7 +7,13 @@ extern crate std;
 use core::str::FromStr;
 
 use chrono::Datelike;
+use zerocopy::{
+    byteorder::{LittleEndian, U32},
+    FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
+};
 
+#[cfg(feature = "lms")]
+pub mod lms;
 #[cfg(test)]
 mod tests;
 
@@ -27,15 +33,7 @@ pub enum Trust {
 
 #[derive(Debug, Clone)]
 pub struct Header {
-    magic: [u8; 4],
-    timestamp: [u8; 4],
-    date: [u8; 14],
-    version: [u8; 20],
-    bin_size: [u8; 4],
-    pubkey1: [u8; 33],
-    signature1: [u8; 64],
-    pubkey2: [u8; 33],
-    signature2: [u8; 64],
+    payload: Payload,
 
     /// Size of the header in bytes (not present in the header).
     size: usize,
@@ -45,6 +43,47 @@ pub struct Header {
     bin_hash: [u8; 32],
     /// State of trust according to included signatures (not present in the header).
     trust: Trust,
+}
+
+/// The header before its reserved bytes.
+#[derive(Debug, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct Payload {
+    fields: Fields,
+    pubkey1: [u8; 33],
+    signature1: [u8; 64],
+    pubkey2: [u8; 33],
+    signature2: [u8; 64],
+}
+
+/// The header fields that the digest covers.
+#[derive(Debug, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct Fields {
+    magic: [u8; 4],
+    timestamp: U32<LittleEndian>,
+    date: [u8; 14],
+    version: [u8; 20],
+    bin_size: U32<LittleEndian>,
+}
+
+// Device bootloaders verify this layout, so it must never change.
+const _: () = assert!(size_of::<Fields>() == 46 && size_of::<Payload>() == 240);
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct FieldsHashInput {
+    fields: Fields,
+    padding: [u8; 128 - size_of::<Fields>()],
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct DigestHashInput {
+    header_hash: [u8; 32],
+    reserved_hash: [u8; 32],
+    bin_hash: [u8; 32],
+    padding: [u8; 32],
 }
 
 /// SHA-256 hash function.
@@ -105,12 +144,12 @@ impl Header {
 
     /// Magic number.
     pub fn magic(&self) -> Magic {
-        Magic(self.magic)
+        Magic(self.payload.fields.magic)
     }
 
     /// Binary timestamp in seconds since the Unix epoch.
     pub fn timestamp(&self) -> u32 {
-        u32::from_le_bytes(self.timestamp)
+        self.payload.fields.timestamp.get()
     }
 
     /// Human-readable binary date.
@@ -118,47 +157,44 @@ impl Header {
     /// Used for displaying the binary date during device boot, where advanced
     /// date manipulation functions are not available.
     pub fn date(&self) -> &str {
-        let first_zero = self
-            .date
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.date.len());
-        core::str::from_utf8(&self.date[..first_zero]).expect("validated")
+        let date = &self.payload.fields.date;
+        let first_zero = date.iter().position(|&b| b == 0).unwrap_or(date.len());
+        core::str::from_utf8(&date[..first_zero]).expect("validated")
     }
 
     /// Binary version.
     pub fn version(&self) -> &str {
-        let first_zero = self
-            .version
+        let version = &self.payload.fields.version;
+        let first_zero = version
             .iter()
             .position(|&b| b == 0)
-            .unwrap_or(self.version.len());
-        core::str::from_utf8(&self.version[..first_zero]).expect("validated")
+            .unwrap_or(version.len());
+        core::str::from_utf8(&version[..first_zero]).expect("validated")
     }
 
     /// The size of the binary.
     pub fn bin_size(&self) -> u32 {
-        u32::from_le_bytes(self.bin_size)
+        self.payload.fields.bin_size.get()
     }
 
     /// Public key of the first signer.
     pub fn pubkey1(&self) -> [u8; 33] {
-        self.pubkey1
+        self.payload.pubkey1
     }
 
     /// First signature.
     pub fn signature1(&self) -> [u8; 64] {
-        self.signature1
+        self.payload.signature1
     }
 
     /// Public key of the second signer.
     pub fn pubkey2(&self) -> [u8; 33] {
-        self.pubkey2
+        self.payload.pubkey2
     }
 
     /// Second signature.
     pub fn signature2(&self) -> [u8; 64] {
-        self.signature2
+        self.payload.signature2
     }
 
     /// Hash of the binary that this header is for.
@@ -199,14 +235,14 @@ impl Header {
             Signer::Trusted => {
                 // Trusted key is used, so both first and second signatures need to be filled
                 // in. This key is used for the first signature.
-                header.pubkey1 = secp.pubkey();
-                header.signature1 = secp.sign_ecdsa(header.hash);
+                header.payload.pubkey1 = secp.pubkey();
+                header.payload.signature1 = secp.sign_ecdsa(header.hash);
             }
             Signer::Developer => {
                 // Developer key is used, so only the second signature is filled in.
                 // The first signature is left empty (zeroed out).
-                header.pubkey2 = secp.pubkey();
-                header.signature2 = secp.sign_ecdsa(header.hash);
+                header.payload.pubkey2 = secp.pubkey();
+                header.payload.signature2 = secp.sign_ecdsa(header.hash);
                 header.trust = Trust::ThirdParty;
             }
         }
@@ -235,17 +271,17 @@ impl Header {
         }
 
         let mut header = Self {
-            magic: magic.0,
-            timestamp: timestamp.to_le_bytes(),
-            date: [0; 14],
-            version: [0; 20],
-            bin_size: u32::try_from(binary.len())
-                .map_err(|_| Error::BinaryTooLong)?
-                .to_le_bytes(),
-            pubkey1: [0; 33],
-            signature1: [0; 64],
-            pubkey2: [0; 33],
-            signature2: [0; 64],
+            payload: Payload {
+                fields: Fields {
+                    magic: magic.0,
+                    timestamp: timestamp.into(),
+                    bin_size: u32::try_from(binary.len())
+                        .map_err(|_| Error::BinaryTooLong)?
+                        .into(),
+                    ..Fields::new_zeroed()
+                },
+                ..Payload::new_zeroed()
+            },
             size: header_size,
             hash: [0; 32],
             bin_hash: [0; 32],
@@ -254,11 +290,7 @@ impl Header {
         header.set_date(timestamp);
         header.set_version(version)?;
         let reserved = [0; Self::MAX_SIZE];
-        header.hash(
-            &reserved[..header_size - header.payload_size()],
-            binary,
-            sha,
-        );
+        header.hash(&reserved[..header_size - size_of::<Payload>()], binary, sha);
         header.validate_fields(binary, true)?;
         Ok(header)
     }
@@ -289,11 +321,11 @@ impl Header {
 
         // When parsing an existing header, there should always be at least one
         // signature.
-        if header.signature1 == [0; 64] && header.signature2 == [0; 64] {
+        if header.payload.signature1 == [0; 64] && header.payload.signature2 == [0; 64] {
             return Err(Error::HeaderWithNoSignature);
         }
 
-        let reserved = &data[header.payload_size()..header_size];
+        let reserved = &data[size_of::<Payload>()..header_size];
         let binary = &data[header_size..];
         header.hash(reserved, binary, sha);
         header.verify_signatures(known_signers, secp)?;
@@ -353,13 +385,13 @@ impl Header {
         let Some(mut parsed) = Self::deserialize(header, magics, header.len())? else {
             return Ok(None);
         };
-        if parsed.signature1 != [0; 64] || parsed.signature2 != [0; 64] {
+        if parsed.payload.signature1 != [0; 64] || parsed.payload.signature2 != [0; 64] {
             return Err(Error::HeaderAlreadySigned);
         }
         parsed.validate_fields(&[], false)?;
         // `serialize` writes the padding as zeros, so other padding gives a digest the signed header
         // can't reproduce.
-        let reserved = &header[parsed.payload_size()..];
+        let reserved = &header[size_of::<Payload>()..];
         if reserved.iter().any(|&byte| byte != 0) {
             return Err(Error::InvalidReservedBytes);
         }
@@ -404,7 +436,7 @@ impl Header {
 
         // When parsing an existing header, there should always be at least one
         // signature.
-        if header.signature1 == [0; 64] && header.signature2 == [0; 64] {
+        if header.payload.signature1 == [0; 64] && header.payload.signature2 == [0; 64] {
             return Err(Error::HeaderWithNoSignature);
         }
 
@@ -413,7 +445,7 @@ impl Header {
             return Err(Error::InvalidSize);
         }
 
-        let reserved = &header_data[header.payload_size()..header_size];
+        let reserved = &header_data[size_of::<Payload>()..header_size];
 
         // Hash the binary with a streaming SHA-256
         header
@@ -437,16 +469,9 @@ impl Header {
             return Err(Error::SerializeBufferTooSmall);
         }
 
-        buf[..4].copy_from_slice(&self.magic);
-        buf[4..8].copy_from_slice(&self.timestamp);
-        buf[8..22].copy_from_slice(&self.date);
-        buf[22..42].copy_from_slice(&self.version);
-        buf[42..46].copy_from_slice(&self.bin_size);
-        buf[46..79].copy_from_slice(&self.pubkey1);
-        buf[79..143].copy_from_slice(&self.signature1);
-        buf[143..176].copy_from_slice(&self.pubkey2);
-        buf[176..240].copy_from_slice(&self.signature2);
-        buf[240..self.size].fill(0);
+        let (payload, reserved) = buf[..self.size].split_at_mut(size_of::<Payload>());
+        payload.copy_from_slice(self.payload.as_bytes());
+        reserved.fill(0);
 
         Ok(())
     }
@@ -456,7 +481,7 @@ impl Header {
     /// The first signature must be present, and the second signature must be
     /// missing, otherwise an error is returned.
     pub fn add_second_signature(&mut self, secp: &impl Secp256k1Sign) -> Result<(), Error> {
-        if self.signature1 == [0; 64] && self.signature2 == [0; 64] {
+        if self.payload.signature1 == [0; 64] && self.payload.signature2 == [0; 64] {
             return Err(Error::Signature1Missing);
         }
         self.insert_signature(secp.pubkey(), secp.sign_ecdsa(self.hash))
@@ -468,60 +493,25 @@ impl Header {
     /// The signature itself is not verified. An error is returned if the
     /// second slot is already filled, or if `pubkey` already signed the first.
     pub fn insert_signature(&mut self, pubkey: [u8; 33], signature: [u8; 64]) -> Result<(), Error> {
-        if self.signature2 != [0; 64] {
+        if self.payload.signature2 != [0; 64] {
             return Err(Error::Signature2Present);
         }
-        if self.signature1 == [0; 64] {
-            self.pubkey1 = pubkey;
-            self.signature1 = signature;
-        } else if self.pubkey1 == pubkey {
+        if self.payload.signature1 == [0; 64] {
+            self.payload.pubkey1 = pubkey;
+            self.payload.signature1 = signature;
+        } else if self.payload.pubkey1 == pubkey {
             return Err(Error::PubkeyAlreadyUsed);
         } else {
-            self.pubkey2 = pubkey;
-            self.signature2 = signature;
+            self.payload.pubkey2 = pubkey;
+            self.payload.signature2 = signature;
         }
         Ok(())
     }
 
-    /// Returns the size of the actual header data in bytes (excuding the reserved padding).
-    #[inline]
-    const fn payload_size(&self) -> usize {
-        self.magic.len()
-            + self.timestamp.len()
-            + self.date.len()
-            + self.version.len()
-            + self.bin_size.len()
-            + self.pubkey1.len()
-            + self.signature1.len()
-            + self.pubkey2.len()
-            + self.signature2.len()
-    }
-
     /// Update the trust status according to a list of known trusted signers.
-    ///
-    /// No assumption is done during this check because the header could have been maliciously manually
-    /// modified.
     fn update_trust(&mut self, known_signers: &[[u8; 33]]) -> Result<(), Error> {
-        self.trust = if known_signers.is_empty() {
-            Trust::Disabled
-        } else {
-            match (self.pubkey1, self.pubkey2) {
-                (pubkey1, pubkey2)
-                    if known_signers.contains(&pubkey1)
-                        && known_signers.contains(&pubkey2)
-                        && pubkey1 != pubkey2 =>
-                {
-                    Trust::FullyTrusted
-                }
-                (pubkey1, pubkey2) if known_signers.contains(&pubkey1) && pubkey2 == [0; 33] => {
-                    Trust::PartiallyTrusted
-                }
-                (pubkey1, pubkey2) if pubkey1 == [0; 33] && !known_signers.contains(&pubkey2) => {
-                    Trust::ThirdParty
-                }
-                _ => return Err(Error::BrokenSignatures),
-            }
-        };
+        self.trust = trust(&self.payload.pubkey1, &self.payload.pubkey2, known_signers)
+            .ok_or(Error::BrokenSignatures)?;
         Ok(())
     }
 
@@ -548,26 +538,12 @@ impl Header {
             return Err(Error::HeaderTooShort);
         }
 
-        let timestamp = data[4..8].try_into().unwrap();
-        let date = data[8..22].try_into().unwrap();
-        let version = data[22..42].try_into().unwrap();
-        let bin_size = data[42..46].try_into().unwrap();
-        let pubkey1 = data[46..79].try_into().unwrap();
-        let signature1 = data[79..143].try_into().unwrap();
-        let pubkey2 = data[143..176].try_into().unwrap();
-        let signature2 = data[176..240].try_into().unwrap();
+        let (payload, _) =
+            Payload::read_from_prefix(&data[..header_size]).map_err(|_| Error::HeaderTooShort)?;
 
         Ok(Some(Self {
             size: header_size,
-            magic,
-            timestamp,
-            date,
-            version,
-            bin_size,
-            pubkey1,
-            signature1,
-            pubkey2,
-            signature2,
+            payload,
             hash: [0; 32],
             bin_hash: [0; 32],
             trust: Trust::Unverified,
@@ -576,20 +552,11 @@ impl Header {
 
     /// Hash up the header fields (magic, timestamp, date, version, bin_size)
     fn compute_header_fields_hash(&self, sha: &impl Sha256) -> [u8; 32] {
-        let mut hash_buf = [0; 128];
-
-        // Fill header hash buf with header data
-        let mut offset = 0;
-        hash_buf[offset..offset + self.magic.len()].copy_from_slice(&self.magic);
-        offset += self.magic.len();
-        hash_buf[offset..offset + self.timestamp.len()].copy_from_slice(&self.timestamp);
-        offset += self.timestamp.len();
-        hash_buf[offset..offset + self.date.len()].copy_from_slice(&self.date);
-        offset += self.date.len();
-        hash_buf[offset..offset + self.version.len()].copy_from_slice(&self.version);
-        offset += self.version.len();
-        hash_buf[offset..offset + self.bin_size.len()].copy_from_slice(&self.bin_size);
-        sha.hash(&hash_buf)
+        let input = FieldsHashInput {
+            fields: self.payload.fields.clone(),
+            padding: [0; 128 - size_of::<Fields>()],
+        };
+        sha.hash(input.as_bytes())
     }
 
     /// Compute the final hash from the header, reserved, and binary hashes
@@ -601,11 +568,13 @@ impl Header {
         bin_hash: [u8; 32],
         sha: &impl Sha256,
     ) {
-        let mut hash_buf = [0u8; 128];
-        hash_buf[0..32].copy_from_slice(&header_hash);
-        hash_buf[32..64].copy_from_slice(&reserved_hash);
-        hash_buf[64..96].copy_from_slice(&bin_hash);
-        let hash = sha.hash(&hash_buf);
+        let input = DigestHashInput {
+            header_hash,
+            reserved_hash,
+            bin_hash,
+            padding: [0; 32],
+        };
+        let hash = sha.hash(input.as_bytes());
 
         // Hash twice to prevent length extension attacks
         self.hash = sha.hash(&hash);
@@ -642,26 +611,26 @@ impl Header {
         known_signers: &[[u8; 33]],
         secp: &impl Secp256k1Verify,
     ) -> Result<(), Error> {
-        if self.signature1 != [0; 64] {
-            if secp.verify_ecdsa(self.hash, self.signature1, self.pubkey1)
+        if self.payload.signature1 != [0; 64] {
+            if secp.verify_ecdsa(self.hash, self.payload.signature1, self.payload.pubkey1)
                 != VerificationResult::Valid
             {
                 return Err(Error::InvalidSignature1);
             }
             // Trusted scheme only
-            if !known_signers.is_empty() && !known_signers.contains(&self.pubkey1) {
+            if !known_signers.is_empty() && !known_signers.contains(&self.payload.pubkey1) {
                 return Err(Error::UnknownPubkey1);
             }
         }
-        if self.signature2 != [0; 64] {
-            if secp.verify_ecdsa(self.hash, self.signature2, self.pubkey2)
+        if self.payload.signature2 != [0; 64] {
+            if secp.verify_ecdsa(self.hash, self.payload.signature2, self.payload.pubkey2)
                 != VerificationResult::Valid
             {
                 return Err(Error::InvalidSignature2);
             }
             if !known_signers.is_empty()
-                && !known_signers.contains(&self.pubkey2)
-                && self.signature1 != [0; 64]
+                && !known_signers.contains(&self.payload.pubkey2)
+                && self.payload.signature1 != [0; 64]
             {
                 // Trusted scheme only
                 return Err(Error::UnknownPubkey2);
@@ -674,34 +643,31 @@ impl Header {
     fn validate_fields(&self, binary: &[u8], check_size: bool) -> Result<(), Error> {
         // Validate that the version string is UTF-8 formatted according to SemVer, and
         // that the unused bytes are all zero.
-        let first_zero = self
-            .version
+        let version = &self.payload.fields.version;
+        let first_zero = version
             .iter()
             .position(|&b| b == 0)
-            .unwrap_or(self.version.len());
-        let _version = core::str::from_utf8(&self.version[..first_zero])
-            .map_err(|_| Error::InvalidVersionUtf8)?;
+            .unwrap_or(version.len());
+        let _version =
+            core::str::from_utf8(&version[..first_zero]).map_err(|_| Error::InvalidVersionUtf8)?;
         #[cfg(feature = "semver")]
         semver::Version::from_str(_version).map_err(|_| Error::InvalidVersionSemver)?;
-        if self.version[first_zero..].iter().any(|&b| b != 0) {
+        if version[first_zero..].iter().any(|&b| b != 0) {
             return Err(Error::InvalidVersionTrailingBytes);
         }
 
         // Validate that the date string is UTF-8, and that the unused bytes are all
         // zero.
-        let first_zero = self
-            .date
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.date.len());
-        core::str::from_utf8(&self.date[..first_zero]).map_err(|_| Error::InvalidDateUtf8)?;
-        if self.date[first_zero..].iter().any(|&b| b != 0) {
+        let date = &self.payload.fields.date;
+        let first_zero = date.iter().position(|&b| b == 0).unwrap_or(date.len());
+        core::str::from_utf8(&date[..first_zero]).map_err(|_| Error::InvalidDateUtf8)?;
+        if date[first_zero..].iter().any(|&b| b != 0) {
             return Err(Error::InvalidDateTrailingBytes);
         }
 
         // Verify that the binary size is correct if requested
         if check_size {
-            let bin_size = u32::from_le_bytes(self.bin_size);
+            let bin_size = self.bin_size();
             let actual_bin_size = u32::try_from(binary.len()).map_err(|_| Error::BinaryTooLong)?;
             if bin_size != actual_bin_size {
                 return Err(Error::InvalidBinarySize {
@@ -712,10 +678,10 @@ impl Header {
         }
 
         // If a signature is zero, the corresponding pubkey must also be zero.
-        if self.signature1 == [0; 64] && self.pubkey1 != [0; 33] {
+        if self.payload.signature1 == [0; 64] && self.payload.pubkey1 != [0; 33] {
             return Err(Error::InvalidPubkey1);
         }
-        if self.signature2 == [0; 64] && self.pubkey2 != [0; 33] {
+        if self.payload.signature2 == [0; 64] && self.payload.pubkey2 != [0; 33] {
             return Err(Error::InvalidPubkey2);
         }
 
@@ -725,6 +691,7 @@ impl Header {
     /// Set the binary date field.
     fn set_date(&mut self, timestamp: u32) {
         let date = chrono::DateTime::from_timestamp(timestamp.into(), 0).expect("before 2106");
+        let buf = &mut self.payload.fields.date;
         let month_num = date.month();
         let month: &[u8] = match month_num {
             1 => b"Jan",
@@ -741,43 +708,71 @@ impl Header {
             12 => b"Dec",
             _ => unreachable!(),
         };
-        self.date.fill(0);
+        buf.fill(0);
 
         let mut offset = 0;
-        push_slice(&mut self.date, &mut offset, month);
+        push_slice(buf, &mut offset, month);
 
         // Keep month abbreviations punctuated except months that fit naturally in 3-4 chars
         // without punctuation (May/June/July).
         if !(5..=7).contains(&month_num) {
-            push_byte(&mut self.date, &mut offset, b'.');
+            push_byte(buf, &mut offset, b'.');
         }
 
-        push_byte(&mut self.date, &mut offset, b' ');
+        push_byte(buf, &mut offset, b' ');
 
         let day = date.day();
         if day >= 10 {
-            push_byte(&mut self.date, &mut offset, ascii_digit(day / 10));
+            push_byte(buf, &mut offset, ascii_digit(day / 10));
         }
-        push_byte(&mut self.date, &mut offset, ascii_digit(day % 10));
+        push_byte(buf, &mut offset, ascii_digit(day % 10));
 
-        push_byte(&mut self.date, &mut offset, b',');
-        push_byte(&mut self.date, &mut offset, b' ');
+        push_byte(buf, &mut offset, b',');
+        push_byte(buf, &mut offset, b' ');
 
         let year: u32 = date.year().try_into().expect("year in timestamp is valid");
-        push_byte(&mut self.date, &mut offset, ascii_digit((year / 1000) % 10));
-        push_byte(&mut self.date, &mut offset, ascii_digit((year / 100) % 10));
-        push_byte(&mut self.date, &mut offset, ascii_digit((year / 10) % 10));
-        push_byte(&mut self.date, &mut offset, ascii_digit(year % 10));
+        push_byte(buf, &mut offset, ascii_digit((year / 1000) % 10));
+        push_byte(buf, &mut offset, ascii_digit((year / 100) % 10));
+        push_byte(buf, &mut offset, ascii_digit((year / 10) % 10));
+        push_byte(buf, &mut offset, ascii_digit(year % 10));
     }
 
     /// Set the binary version field.
     fn set_version(&mut self, version: &str) -> Result<(), Error> {
-        if version.len() > self.version.len() {
+        if version.len() > self.payload.fields.version.len() {
             return Err(Error::VersionTooLong);
         }
-        self.version[..version.len()].copy_from_slice(version.as_bytes());
+        self.payload.fields.version[..version.len()].copy_from_slice(version.as_bytes());
         Ok(())
     }
+}
+
+/// The trust in the two signature slots of a header or LMS signature file, from their pubkeys, or
+/// `None` if the slots break the signature scheme.
+///
+/// No assumption is done during this check because the slots could have been maliciously manually
+/// modified.
+fn trust<K>(pubkey1: &K, pubkey2: &K, known_signers: &[K]) -> Option<Trust>
+where
+    K: PartialEq + IntoBytes + Immutable,
+{
+    let known = |pubkey| known_signers.contains(pubkey);
+    if known_signers.is_empty() {
+        Some(Trust::Disabled)
+    } else if known(pubkey1) && known(pubkey2) && pubkey1 != pubkey2 {
+        Some(Trust::FullyTrusted)
+    } else if known(pubkey1) && is_zero(pubkey2) {
+        Some(Trust::PartiallyTrusted)
+    } else if is_zero(pubkey1) && !known(pubkey2) {
+        Some(Trust::ThirdParty)
+    } else {
+        None
+    }
+}
+
+// Comparing against a zeroed value stores it in rodata, kilobytes for LMS slots.
+fn is_zero(value: &(impl IntoBytes + Immutable + ?Sized)) -> bool {
+    value.as_bytes().iter().all(|&byte| byte == 0)
 }
 
 /// Who is signing the binary.

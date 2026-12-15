@@ -1,4 +1,7 @@
-use {clap::Parser, sec1::der::Decode, std::io::Read, std::path::PathBuf, zeroize::Zeroizing};
+use {
+    clap::Parser, cosign2::lms, sec1::der::Decode, std::io::Read, std::path::PathBuf,
+    zerocopy::FromBytes, zeroize::Zeroizing,
+};
 
 mod cli;
 mod config;
@@ -7,6 +10,7 @@ pub use config::Error as ConfigError;
 
 /// Program arguments loaded from the CLI and config file.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Args {
     /// Dump the header contents to stdout.
     Dump {
@@ -14,6 +18,8 @@ pub enum Args {
         magic: Option<cosign2::Magic>,
         header_size: usize,
     },
+    /// Generate an LMS key.
+    LmsKeygen { secret: PathBuf },
     /// Sign a binary file.
     Sign {
         pubkey: Option<secp256k1::PublicKey>,
@@ -23,8 +29,19 @@ pub enum Args {
         version: Option<semver::Version>,
         magic: Option<cosign2::Magic>,
         known_pubkeys: Vec<secp256k1::PublicKey>,
+        ext: Option<ExtSig>,
         developer: bool,
         header_size: usize,
+    },
+}
+
+/// Extended signature, made with the ECDSA one and written to `<output>.sig`.
+#[derive(Debug, Clone)]
+pub enum ExtSig {
+    Lms {
+        secret: PathBuf,
+        pubkey: Option<lms::PublicKey>,
+        known_pubkeys: Vec<lms::PublicKey>,
     },
 }
 
@@ -50,6 +67,7 @@ where
             magic: magic.map(parse_magic).transpose()?,
             header_size: header_size.into(),
         }),
+        cli::Command::LmsKeygen { secret } => Ok(Args::LmsKeygen { secret }),
         cli::Command::Sign {
             pubkey,
             secret,
@@ -63,6 +81,7 @@ where
             magic,
             known_pubkey: known_pubkeys,
             header_size,
+            ext,
         } => {
             // Load and validate the config.
             let config = config.map(|c| config::Config::load(&c)).transpose()?;
@@ -82,6 +101,7 @@ where
                 .as_ref()
                 .and_then(|config| config.known_pubkeys.clone());
             let config_magic = config.as_ref().and_then(|config| config.magic.clone());
+            let config_lms = config.as_ref().and_then(|config| config.lms.clone());
 
             // Reconcile the CLI and config arguments. Error if anything is specified both
             // on the CLI and in the config file.
@@ -144,6 +164,46 @@ where
                 .private_key;
             let secret =
                 secp256k1::SecretKey::from_slice(secret).map_err(Error::InvalidSecretKey)?;
+            let ext = match ext {
+                None => None,
+                Some(cli::ExtSig::Lms {
+                    pubkey,
+                    secret,
+                    known_pubkey,
+                }) => {
+                    // Reconcile with the config's `[lms]` table, like the ECDSA arguments.
+                    let config = config_lms.unwrap_or_default();
+                    if let Some(secret) = &config.secret {
+                        if !secret.is_absolute() {
+                            return Err(Error::SecretPathNotAbsoluteInConfig(secret.clone()));
+                        }
+                    }
+                    let pubkey = match (pubkey, config.pubkey) {
+                        (Some(_), Some(_)) => return Err(Error::LmsPubkeyInConfigAndCli),
+                        (pubkey, config_pubkey) => pubkey.or(config_pubkey),
+                    };
+                    let secret = match (secret, config.secret) {
+                        (Some(_), Some(_)) => return Err(Error::LmsSecretInConfigAndCli),
+                        (secret, config_secret) => secret.or(config_secret),
+                    };
+                    let known_pubkeys = match (known_pubkey, config.known_pubkeys) {
+                        (Some(_), Some(_)) => return Err(Error::LmsKnownPubkeysInConfigAndCli),
+                        (known, config_known) => known.or(config_known).unwrap_or_default(),
+                    };
+                    Some(ExtSig::Lms {
+                        secret: secret.ok_or(Error::LmsSecretMissing)?,
+                        pubkey: pubkey
+                            .map(|pubkey| parse_lms_pubkey(&pubkey).ok_or(Error::InvalidLmsPubkey))
+                            .transpose()?,
+                        known_pubkeys: known_pubkeys
+                            .into_iter()
+                            .map(|known| {
+                                parse_lms_pubkey(&known).ok_or(Error::InvalidLmsKnownPubkey(known))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    })
+                }
+            };
             if in_place && output.is_some() {
                 return Err(Error::InPlaceAndOutputSpecified);
             }
@@ -173,10 +233,15 @@ where
                 magic,
                 developer,
                 known_pubkeys,
+                ext,
                 header_size: header_size.into(),
             })
         }
     }
+}
+
+fn parse_lms_pubkey(hex: &str) -> Option<lms::PublicKey> {
+    lms::PublicKey::read_from_bytes(&hex::decode(hex).ok()?).ok()
 }
 
 /// Parse a magic given as 4 ASCII characters or 8 hex digits.
@@ -211,6 +276,12 @@ pub enum Error {
     SecretMissing,
     SecretPathNotAbsoluteInConfig(PathBuf),
     SecretStdinAndPath,
+    LmsKnownPubkeysInConfigAndCli,
+    LmsPubkeyInConfigAndCli,
+    LmsSecretInConfigAndCli,
+    LmsSecretMissing,
+    InvalidLmsKnownPubkey(String),
+    InvalidLmsPubkey,
 }
 
 impl From<pem::PemError> for Error {
@@ -277,6 +348,23 @@ impl std::fmt::Display for Error {
             Error::SecretStdinAndPath => {
                 write!(f, "cannot specify both --secret-stdin and --secret")
             }
+            Error::LmsKnownPubkeysInConfigAndCli => {
+                write!(f, "LMS known pubkeys specified in both config and cli")
+            }
+            Error::LmsPubkeyInConfigAndCli => {
+                write!(f, "LMS pubkey specified in both config and cli")
+            }
+            Error::LmsSecretInConfigAndCli => {
+                write!(f, "LMS secret specified in both config and cli")
+            }
+            Error::LmsSecretMissing => write!(f, "user did not specify an LMS secret key"),
+            Error::InvalidLmsKnownPubkey(pubkey) => {
+                write!(
+                    f,
+                    r#"user specified invalid LMS known public key: "{pubkey}""#
+                )
+            }
+            Error::InvalidLmsPubkey => write!(f, "user specified invalid LMS public key"),
         }
     }
 }

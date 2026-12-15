@@ -12,6 +12,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Dump the header contents to stdout.
     Dump {
@@ -25,6 +26,13 @@ pub enum Command {
         /// Size of the header in bytes.
         #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
         header_size: u16,
+    },
+    /// Generate an LMS key for extended signatures and print its public key in hex.
+    LmsKeygen {
+        /// Path to write the secret key to. Signing updates it in place, as each one-time key is
+        /// used.
+        #[clap(long)]
+        secret: PathBuf,
     },
     /// Sign a binary file.
     Sign {
@@ -60,10 +68,30 @@ pub enum Command {
         #[clap(long)]
         magic: Option<String>,
         /// Known public keys to accept signatures from, separated by commas.
-        #[clap(long)]
+        #[clap(long, value_delimiter = ',')]
         known_pubkey: Option<Vec<String>>,
         /// Size of the header in bytes.
         #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
         header_size: u16,
+        #[command(subcommand)]
+        ext: Option<ExtSig>,
+    },
+}
+
+/// Extended signature, made with the ECDSA one and written to `<output>.sig`.
+#[derive(clap::Subcommand)]
+pub enum ExtSig {
+    /// Also sign with an LMS key.
+    Lms {
+        /// The LMS public key in hex, verified against the LMS secret key to avoid accidental
+        /// signing.
+        #[clap(long)]
+        pubkey: Option<String>,
+        /// Path to the LMS secret key from `lms-keygen`.
+        #[clap(long)]
+        secret: Option<PathBuf>,
+        /// Known LMS public keys to accept signatures from, separated by commas.
+        #[clap(long, value_delimiter = ',')]
+        known_pubkey: Option<Vec<String>>,
     },
 }
