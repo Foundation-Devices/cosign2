@@ -9,6 +9,9 @@ pub struct Config {
     pub secret: Option<PathBuf>,
     pub known_pubkeys: Option<Vec<String>>,
     pub magic: Option<String>,
+    pub ext_pubkey: Option<String>,
+    pub ext_secret: Option<PathBuf>,
+    pub ext_known_pubkeys: Option<Vec<String>>,
 }
 
 impl Config {

@@ -8,6 +8,8 @@ use core::str::FromStr;
 
 use chrono::Datelike;
 
+#[cfg(feature = "lms")]
+pub mod lms;
 #[cfg(test)]
 mod tests;
 

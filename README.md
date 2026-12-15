@@ -42,9 +42,10 @@ The following commands are supported:
 Usage: cosign2 <COMMAND>
 
 Commands:
-  dump  Dump the header contents to stdout
-  sign  Sign a binary file
-  help  Print this message or the help of the given subcommand(s)
+  dump        Dump the header contents to stdout
+  lms-keygen  Generate an LMS key for extended signatures and print its public key in hex
+  sign        Sign a binary file
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -79,6 +80,10 @@ Options:
           Path to PEM-encoded secret key
       --secret-stdin
           Read the PEM-encoded secret key from stdin, so it never has to exist as a file
+      --ext-pubkey <EXT_PUBKEY>
+          The extended public key in hex, verified against the extended secret key to avoid accidental signing
+      --ext-secret <EXT_SECRET>
+          Path to the LMS secret key from `lms-keygen`
   -c, --config <CONFIG>
           Path to config file
   -i, --input <INPUT>
@@ -95,8 +100,12 @@ Options:
           Header magic, as 4 ASCII characters or 8 hex digits
       --known-pubkey <KNOWN_PUBKEY>
           Known public keys to accept signatures from, separated by commas
+      --ext-known-pubkey <EXT_KNOWN_PUBKEY>
+          Known extended public keys to accept signatures from, separated by commas
       --header-size <HEADER_SIZE>
           Size of the header in bytes [default: 2048]
+      --ext-sig-type <EXT_SIG_TYPE>
+          Type of extended signature to write, with the ECDSA one, in `<output>.sig` [default: none] [possible values: none, lms]
   -h, --help
           Print help
 ```
@@ -130,6 +139,17 @@ fields and the binary hash.
 The known public keys are the verifier's list of release signers, given with `--known-pubkey`
 or `known_pubkeys`.
 
+## LMS Signatures
+
+With `--ext-sig-type lms`, each signer also signs the header digest with an LMS key
+(RFC 8554, `LMS_SHA256_M32_H15` with `LMOTS_SHA256_N32_W4`), into `<output>.sig` next to the
+signed file. That file has the same two slots and rules as the header, and `dump` verifies it
+when it is present.
+
+`cosign2 lms-keygen --secret <path>` writes a new key and prints its public key. An LMS key
+signs 32768 times, each with a one-time key that must never be used twice: signing advances
+the key file in place, under a lock. Never copy the key file, nor restore it from a backup.
+
 ## Configuration File
 
 To avoid repeating CLI flags whenever running the tool, the user can specify a config file.
@@ -145,6 +165,8 @@ known_pubkeys = [
     "03cb8e4219d3c8f269ab2ed3acb71a4b1722c76a0c348ea11fa79b4639bef45094",
 ]
 magic = "ABC1"
+ext_pubkey = "00000007000000033d8b2035a0be68723ae82c31f9586af9b6e3aebe77847c5832eafbbd445ee66a28b4f7dcd3d693d98c415410074ca5f3"
+ext_secret = "/absolute/path/to/lms.key" # NOTE: the path must be absolute
 ```
 
 All the fields are optional, and an unknown field is an error. Specifying the same argument

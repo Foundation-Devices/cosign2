@@ -1,3 +1,7 @@
 [workspace]
 members = ["cosign2", "cosign2-bin"]
 resolver = "2"
+
+# Tests generate LMS keys, 2^15 one-time public keys each: minutes without optimizations.
+[profile.test]
+opt-level = 3
