@@ -60,7 +60,7 @@ pub enum Command {
         #[clap(long)]
         magic: Option<String>,
         /// Known public keys to accept signatures from, separated by commas.
-        #[clap(long)]
+        #[clap(long, value_delimiter = ',')]
         known_pubkey: Option<Vec<String>>,
         /// Size of the header in bytes.
         #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
