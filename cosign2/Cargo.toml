@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 chrono = { version = "0.4", default-features = false }
 semver = { version = "1.0", default-features = false, optional = true }
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [features]
 semver = ["dep:semver"]

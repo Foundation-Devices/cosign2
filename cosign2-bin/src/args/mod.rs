@@ -1,6 +1,6 @@
 use {
     clap::Parser, cosign2::lms, sec1::der::Decode, std::io::Read, std::path::PathBuf,
-    zeroize::Zeroizing,
+    zerocopy::FromBytes, zeroize::Zeroizing,
 };
 
 mod cli;
@@ -25,13 +25,13 @@ pub enum Args {
         pubkey: Option<secp256k1::PublicKey>,
         secret: secp256k1::SecretKey,
         /// LMS secret key file and its expected public key, to also sign `<output>.sig`.
-        ext_secret: Option<(PathBuf, Option<[u8; lms::PUBLIC_KEY_BYTES]>)>,
+        ext_secret: Option<(PathBuf, Option<lms::PublicKey>)>,
         input: PathBuf,
         output: Output,
         version: Option<semver::Version>,
         magic: Option<cosign2::Magic>,
         known_pubkeys: Vec<secp256k1::PublicKey>,
-        ext_known_pubkeys: Vec<[u8; lms::PUBLIC_KEY_BYTES]>,
+        ext_known_pubkeys: Vec<lms::PublicKey>,
         developer: bool,
         header_size: usize,
     },
@@ -238,8 +238,8 @@ where
     }
 }
 
-fn parse_lms_pubkey(hex: &str) -> Option<[u8; lms::PUBLIC_KEY_BYTES]> {
-    hex::decode(hex).ok()?.try_into().ok()
+fn parse_lms_pubkey(hex: &str) -> Option<lms::PublicKey> {
+    lms::PublicKey::read_from_bytes(&hex::decode(hex).ok()?).ok()
 }
 
 /// Parse a magic given as 4 ASCII characters or 8 hex digits.

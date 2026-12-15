@@ -8,7 +8,11 @@ use {
         io::{Read, Seek, Write},
         path::{Path, PathBuf},
     },
-    zeroize::Zeroizing,
+    zerocopy::{
+        byteorder::{BigEndian, U32},
+        FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
+    },
+    zeroize::{Zeroize, Zeroizing},
 };
 
 mod args;
@@ -149,13 +153,14 @@ where
                     )
                     .map_err(Error::Stdout)?;
                     if let Some(data) = read_sig_file(&input)? {
-                        let sig_file = lms::SigFileRef::parse(&data)?;
+                        let sig_file = lms::SigFile::parse(&data)?;
                         sig_file.verify(*header.digest(), &[], &Sha256)?;
                         for (label, pubkey) in [
                             ("lms_pub1", sig_file.pubkey1()),
                             ("lms_pub2", sig_file.pubkey2()),
                         ] {
-                            writeln!(&mut stdout, "{:10} {}", label.bold(), hex::encode(pubkey))
+                            let pubkey = hex::encode(pubkey.as_bytes());
+                            writeln!(&mut stdout, "{:10} {pubkey}", label.bold())
                                 .map_err(Error::Stdout)?;
                         }
                     }
@@ -167,7 +172,7 @@ where
         }
         args::Args::LmsKeygen { secret } => {
             let pubkey = LmsKey::generate(&secret)?;
-            writeln!(&mut stdout, "{}", hex::encode(pubkey)).map_err(Error::Stdout)?;
+            writeln!(&mut stdout, "{}", hex::encode(pubkey.as_bytes())).map_err(Error::Stdout)?;
         }
         args::Args::Sign {
             pubkey: expected_pubkey,
@@ -198,10 +203,12 @@ where
             let mut lms_key = ext_secret
                 .map(|(path, expected_pubkey)| {
                     let key = LmsKey::open(&path)?;
-                    if expected_pubkey.is_some_and(|expected| expected != key.pubkey) {
+                    if expected_pubkey.is_some_and(|expected| expected != key.contents.pubkey) {
                         return Err(Error::ExtKeyMismatch);
                     }
-                    if !ext_known_pubkeys.is_empty() && !ext_known_pubkeys.contains(&key.pubkey) {
+                    if !ext_known_pubkeys.is_empty()
+                        && !ext_known_pubkeys.contains(&key.contents.pubkey)
+                    {
                         return Err(Error::UnknownSigner);
                     }
                     Ok(key)
@@ -300,16 +307,15 @@ where
                 let digest = *header.digest();
                 let (mut sig_file, signer) = if second_signature {
                     let data = read_sig_file(&input_path)?.ok_or(Error::SigFileMissing)?;
-                    lms::SigFileRef::parse(&data)?.verify(digest, &ext_known_pubkeys, &Sha256)?;
-                    (lms::SigFile::parse(&data)?, cosign2::Signer::Trusted)
+                    let sig_file = lms::SigFile::parse(&data)?;
+                    sig_file.verify(digest, &ext_known_pubkeys, &Sha256)?;
+                    (sig_file.clone(), cosign2::Signer::Trusted)
                 } else {
                     // A new header has a new digest, so any older signature file is stale.
                     (lms::SigFile::default(), signer(developer))
                 };
-                sig_file.add_signature(signer, lms_key.pubkey, || lms_key.sign(digest))?;
-                let mut buf = [0; lms::SigFile::SIZE];
-                sig_file.serialize(&mut buf);
-                std::fs::write(&sig_path, buf).map_err(Error::WriteSigFile)?;
+                sig_file.add_signature(signer, lms_key.contents.pubkey, || lms_key.sign(digest))?;
+                std::fs::write(&sig_path, sig_file.as_bytes()).map_err(Error::WriteSigFile)?;
             }
 
             // Write the signed header and binary to output file.
@@ -382,27 +388,55 @@ fn read_sig_file(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
-/// An LMS secret key file from `lms-keygen`: the public key, then the private key of a
-/// single-level `hbs-lms` HSS key, which holds the index of its next one-time key, then the
-/// auxiliary data that spares signing from recomputing the whole tree.
+/// An LMS secret key file from `lms-keygen`.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct LmsKeyFile {
+    pubkey: lms::PublicKey,
+    /// Private key of a single-level `hbs-lms` HSS key, which holds the index of its next one-time
+    /// key.
+    private_key: [u8; 48],
+    /// `hbs-lms` auxiliary data, which spares signing from recomputing the whole tree.
+    aux: [u8; LMS_AUX_BYTES],
+}
+
+// What `hbs-lms` keeps of the top of an H15 tree; signing discards aux data of any other size.
+const LMS_AUX_BYTES: usize = 21_860;
+
+impl Zeroize for LmsKeyFile {
+    fn zeroize(&mut self) {
+        self.as_mut_bytes().zeroize();
+    }
+}
+
+/// A single-level HSS public key (RFC 8554 section 6.1).
+#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct HssPublicKey {
+    levels: U32<BigEndian>,
+    pubkey: lms::PublicKey,
+}
+
+/// A single-level HSS signature (RFC 8554 section 6.2).
+#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct HssSignature {
+    signed_pubkeys: U32<BigEndian>,
+    signature: lms::Signature,
+}
+
 struct LmsKey {
     // Locked until dropped, so that two runs never sign with the same one-time key.
     file: std::fs::File,
-    pubkey: [u8; lms::PUBLIC_KEY_BYTES],
-    private_key: Zeroizing<Vec<u8>>,
-    aux: Vec<u8>,
+    contents: Zeroizing<LmsKeyFile>,
 }
 
-const LMS_PRIVATE_KEY_BYTES: usize = 48;
-const LMS_AUX_BYTES: usize = 32 * 1024;
-
 impl LmsKey {
-    fn generate(path: &Path) -> Result<[u8; lms::PUBLIC_KEY_BYTES], Error> {
+    fn generate(path: &Path) -> Result<lms::PublicKey, Error> {
         let mut seed = hbs_lms::Seed::<Sha256_256>::default();
         getrandom::fill(seed.as_mut_slice()).expect("OS random number generator");
-        let mut aux_buf = [0; LMS_AUX_BYTES];
-        // Shrunk to the size used: signing discards aux data that doesn't end with its HMAC.
-        let mut aux = &mut aux_buf[..];
+        let mut key = Zeroizing::new(LmsKeyFile::new_zeroed());
+        let mut aux = &mut key.aux[..];
         let (private_key, pubkey) = hbs_lms::keygen::<Sha256_256>(
             &[HssParameter::new(
                 LmotsAlgorithm::LmotsW4,
@@ -412,8 +446,16 @@ impl LmsKey {
             Some(&mut aux),
         )
         .map_err(|_| Error::LmsKeygen)?;
-        // A single-level HSS public key is the LMS public key after the level count.
-        let pubkey: [u8; lms::PUBLIC_KEY_BYTES] = pubkey.as_slice()[4..]
+        if aux.len() != LMS_AUX_BYTES {
+            return Err(Error::LmsKeygen);
+        }
+        key.pubkey = HssPublicKey::ref_from_bytes(pubkey.as_slice())
+            .ok()
+            .filter(|pubkey| pubkey.levels.get() == 1)
+            .ok_or(Error::LmsKeygen)?
+            .pubkey;
+        key.private_key = private_key
+            .as_slice()
             .try_into()
             .map_err(|_| Error::LmsKeygen)?;
 
@@ -422,10 +464,9 @@ impl LmsKey {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(path).map_err(Error::ExtSecretFile)?;
-        for part in [&pubkey[..], private_key.as_slice(), aux] {
-            file.write_all(part).map_err(Error::ExtSecretFile)?;
-        }
-        Ok(pubkey)
+        file.write_all(key.as_bytes())
+            .map_err(Error::ExtSecretFile)?;
+        Ok(key.pubkey)
     }
 
     fn open(path: &Path) -> Result<Self, Error> {
@@ -437,42 +478,44 @@ impl LmsKey {
         file.lock().map_err(Error::ExtSecretFile)?;
         let mut data = Zeroizing::new(Vec::new());
         file.read_to_end(&mut data).map_err(Error::ExtSecretFile)?;
-        let (pubkey, data) = data.split_first_chunk().ok_or(Error::InvalidExtSecret)?;
-        if data.len() < LMS_PRIVATE_KEY_BYTES {
-            return Err(Error::InvalidExtSecret);
-        }
-        let (private_key, aux) = data.split_at(LMS_PRIVATE_KEY_BYTES);
+        let key = LmsKeyFile::read_from_bytes(&data).map_err(|_| Error::InvalidExtSecret)?;
         Ok(Self {
             file,
-            pubkey: *pubkey,
-            private_key: Zeroizing::new(private_key.to_vec()),
-            aux: aux.to_vec(),
+            contents: Zeroizing::new(key),
         })
     }
 
     /// Sign `msg` with the next one-time key, saving the key's new state before returning the
     /// signature.
-    fn sign(&mut self, msg: [u8; 32]) -> Result<[u8; lms::SIGNATURE_BYTES], Error> {
-        let mut key = hbs_lms::SigningKey::<Sha256_256>::from_bytes(&self.private_key)
-            .map_err(|_| Error::InvalidExtSecret)?;
-        let signature = key
-            .try_sign_with_aux(&msg, Some(&mut self.aux.as_mut_slice()))
+    fn sign(&mut self, msg: [u8; 32]) -> Result<lms::Signature, Error> {
+        let mut signing_key =
+            hbs_lms::SigningKey::<Sha256_256>::from_bytes(&self.contents.private_key)
+                .map_err(|_| Error::InvalidExtSecret)?;
+        let signature = signing_key
+            .try_sign_with_aux(&msg, Some(&mut &mut self.contents.aux[..]))
             .map_err(|_| Error::LmsSign)?;
-        self.file
-            .seek(std::io::SeekFrom::Start(lms::PUBLIC_KEY_BYTES as u64))
-            .and_then(|_| self.file.write_all(key.as_slice()))
-            .and_then(|()| self.file.sync_data())
-            .map_err(Error::ExtSecretFile)?;
-        self.private_key.copy_from_slice(key.as_slice());
-
-        // A single-level HSS signature is the LMS signature after the count of signed public keys.
-        let signature = signature.as_ref()[4..]
+        self.contents.private_key = signing_key
+            .as_slice()
             .try_into()
             .map_err(|_| Error::LmsSign)?;
-        if lms::verify_lms(msg, &signature, &self.pubkey, &Sha256) != VerificationResult::Valid {
+        self.file
+            .seek(std::io::SeekFrom::Start(
+                std::mem::offset_of!(LmsKeyFile, private_key) as u64,
+            ))
+            .and_then(|_| self.file.write_all(&self.contents.private_key))
+            .and_then(|()| self.file.sync_data())
+            .map_err(Error::ExtSecretFile)?;
+
+        let signature = HssSignature::ref_from_bytes(signature.as_ref())
+            .ok()
+            .filter(|signature| signature.signed_pubkeys.get() == 0)
+            .ok_or(Error::LmsSign)?;
+        if lms::verify_lms(msg, &signature.signature, &self.contents.pubkey, &Sha256)
+            != VerificationResult::Valid
+        {
             return Err(Error::ExtKeyMismatch);
         }
-        Ok(signature)
+        Ok(signature.signature.clone())
     }
 }
 
