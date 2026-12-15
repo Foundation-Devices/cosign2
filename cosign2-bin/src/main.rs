@@ -1,17 +1,13 @@
 use {
     colored::Colorize,
     cosign2::{lms, VerificationResult},
-    hbs_lms::{HssParameter, LmotsAlgorithm, LmsAlgorithm, Sha256_256},
     sha2::Digest,
     std::{
         ffi::OsString,
         io::{Read, Seek, Write},
         path::{Path, PathBuf},
     },
-    zerocopy::{
-        byteorder::{BigEndian, U32},
-        FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
-    },
+    zerocopy::{FromZeros, IntoBytes},
     zeroize::{Zeroize, Zeroizing},
 };
 
@@ -207,12 +203,11 @@ where
                         known_pubkeys,
                     } => {
                         let key = LmsKey::open(&secret)?;
-                        if expected_pubkey.is_some_and(|expected| expected != key.contents.pubkey) {
+                        let pubkey = key.key.public_key();
+                        if expected_pubkey.is_some_and(|expected| expected != pubkey) {
                             return Err(Error::LmsKeyMismatch);
                         }
-                        if !known_pubkeys.is_empty()
-                            && !known_pubkeys.contains(&key.contents.pubkey)
-                        {
+                        if !known_pubkeys.is_empty() && !known_pubkeys.contains(&pubkey) {
                             return Err(Error::UnknownSigner);
                         }
                         Ok((key, known_pubkeys))
@@ -318,7 +313,8 @@ where
                     // A new header has a new digest, so any older signature file is stale.
                     (lms::SigFile::default(), signer(developer))
                 };
-                sig_file.add_signature(signer, lms_key.contents.pubkey, || lms_key.sign(digest))?;
+                let pubkey = lms_key.key.public_key();
+                sig_file.add_signature(signer, pubkey, || lms_key.sign(digest))?;
                 std::fs::write(&sig_path, sig_file.as_bytes()).map_err(Error::WriteSigFile)?;
             }
 
@@ -392,134 +388,85 @@ fn read_sig_file(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
-/// An LMS secret key file from `lms-keygen`.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct LmsKeyFile {
-    pubkey: lms::PublicKey,
-    /// Private key of a single-level `hbs-lms` HSS key, which holds the index of its next one-time
-    /// key.
-    private_key: [u8; 48],
-    /// `hbs-lms` auxiliary data, which spares signing from recomputing the whole tree.
-    aux: [u8; LMS_AUX_BYTES],
-}
-
-// What `hbs-lms` keeps of the top of an H15 tree; signing discards aux data of any other size.
-const LMS_AUX_BYTES: usize = 21_860;
-
-impl Zeroize for LmsKeyFile {
-    fn zeroize(&mut self) {
-        self.as_mut_bytes().zeroize();
-    }
-}
-
-/// A single-level HSS public key (RFC 8554 section 6.1).
-#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct HssPublicKey {
-    levels: U32<BigEndian>,
-    pubkey: lms::PublicKey,
-}
-
-/// A single-level HSS signature (RFC 8554 section 6.2).
-#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct HssSignature {
-    signed_pubkeys: U32<BigEndian>,
-    signature: lms::Signature,
-}
-
+/// An LMS secret key file from `lms-keygen`, the bytes of an [`lms::PrivateKey`].
 struct LmsKey {
     // Locked until dropped, so that two runs never sign with the same one-time key.
     file: std::fs::File,
-    contents: Zeroizing<LmsKeyFile>,
+    key: Box<lms::PrivateKey>,
 }
 
 impl LmsKey {
     fn generate(path: &Path) -> Result<lms::PublicKey, Error> {
-        let mut seed = hbs_lms::Seed::<Sha256_256>::default();
-        getrandom::fill(seed.as_mut_slice()).expect("OS random number generator");
-        let mut key = Zeroizing::new(LmsKeyFile::new_zeroed());
-        let mut aux = &mut key.aux[..];
-        let (private_key, pubkey) = hbs_lms::keygen::<Sha256_256>(
-            &[HssParameter::new(
-                LmotsAlgorithm::LmotsW4,
-                LmsAlgorithm::LmsH15,
-            )],
-            &seed,
-            Some(&mut aux),
-        )
-        .map_err(|_| Error::LmsKeygen)?;
-        if aux.len() != LMS_AUX_BYTES {
-            return Err(Error::LmsKeygen);
-        }
-        key.pubkey = HssPublicKey::ref_from_bytes(pubkey.as_slice())
-            .ok()
-            .filter(|pubkey| pubkey.levels.get() == 1)
-            .ok_or(Error::LmsKeygen)?
-            .pubkey;
-        key.private_key = private_key
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::LmsKeygen)?;
-
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(path).map_err(Error::LmsSecretFile)?;
-        file.write_all(key.as_bytes())
-            .map_err(Error::LmsSecretFile)?;
-        Ok(key.pubkey)
+        let file = options.open(path).map_err(Error::LmsSecretFile)?;
+        let mut key = Self {
+            file,
+            key: lms::PrivateKey::new_box_zeroed().expect("allocate an LMS key"),
+        };
+        let mut id = [0; 16];
+        let mut seed = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut id).expect("OS random number generator");
+        getrandom::fill(&mut *seed).expect("OS random number generator");
+        key.key.generate(id, *seed, &Sha256);
+        key.save()?;
+        Ok(key.key.public_key())
     }
 
     fn open(path: &Path) -> Result<Self, Error> {
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .map_err(Error::LmsSecretFile)?;
         file.lock().map_err(Error::LmsSecretFile)?;
-        let mut data = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut data).map_err(Error::LmsSecretFile)?;
-        let key = LmsKeyFile::read_from_bytes(&data).map_err(|_| Error::InvalidLmsSecret)?;
-        Ok(Self {
+        let size = file.metadata().map_err(Error::LmsSecretFile)?.len();
+        if size != size_of::<lms::PrivateKey>() as u64 {
+            return Err(Error::InvalidLmsSecret);
+        }
+        let mut key = Self {
             file,
-            contents: Zeroizing::new(key),
-        })
+            key: lms::PrivateKey::new_box_zeroed().expect("allocate an LMS key"),
+        };
+        key.file
+            .read_exact(key.key.as_mut_bytes())
+            .map_err(Error::LmsSecretFile)?;
+        Ok(key)
     }
 
     /// Sign `msg` with the next one-time key, saving the key's new state before returning the
     /// signature.
     fn sign(&mut self, msg: [u8; 32]) -> Result<lms::Signature, Error> {
-        let mut signing_key =
-            hbs_lms::SigningKey::<Sha256_256>::from_bytes(&self.contents.private_key)
-                .map_err(|_| Error::InvalidLmsSecret)?;
-        let signature = signing_key
-            .try_sign_with_aux(&msg, Some(&mut &mut self.contents.aux[..]))
-            .map_err(|_| Error::LmsSign)?;
-        self.contents.private_key = signing_key
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::LmsSign)?;
-        self.file
-            .seek(std::io::SeekFrom::Start(
-                std::mem::offset_of!(LmsKeyFile, private_key) as u64,
-            ))
-            .and_then(|_| self.file.write_all(&self.contents.private_key))
-            .and_then(|()| self.file.sync_data())
-            .map_err(Error::LmsSecretFile)?;
-
-        let signature = HssSignature::ref_from_bytes(signature.as_ref())
-            .ok()
-            .filter(|signature| signature.signed_pubkeys.get() == 0)
-            .ok_or(Error::LmsSign)?;
-        if lms::verify_lms(msg, &signature.signature, &self.contents.pubkey, &Sha256)
+        let mut c = [0; 32];
+        getrandom::fill(&mut c).expect("OS random number generator");
+        let signature = self
+            .key
+            .sign(msg, c, &Sha256)
+            .ok_or(Error::LmsKeyExhausted)?;
+        self.save()?;
+        // A corrupted key file signs with a tree that no longer matches its public key.
+        if lms::verify_lms(msg, &signature, &self.key.public_key(), &Sha256)
             != VerificationResult::Valid
         {
-            return Err(Error::LmsKeyMismatch);
+            return Err(Error::InvalidLmsSecret);
         }
-        Ok(signature.signature.clone())
+        Ok(signature)
+    }
+
+    fn save(&mut self) -> Result<(), Error> {
+        self.file
+            .seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| self.file.write_all(self.key.as_bytes()))
+            .and_then(|()| self.file.sync_data())
+            .map_err(Error::LmsSecretFile)
+    }
+}
+
+impl Drop for LmsKey {
+    fn drop(&mut self) {
+        self.key.as_mut_bytes().zeroize();
     }
 }
 
@@ -669,10 +616,9 @@ enum Error {
     InvalidLmsSecret,
     KeyMismatch,
     Lms(lms::Error),
+    LmsKeyExhausted,
     LmsKeyMismatch,
-    LmsKeygen,
     LmsSecretFile(std::io::Error),
-    LmsSign,
     MagicMismatch {
         header: cosign2::Magic,
         expected: cosign2::Magic,
@@ -726,10 +672,9 @@ impl std::fmt::Display for Error {
             Error::InvalidLmsSecret => write!(f, "invalid LMS secret key file"),
             Error::KeyMismatch => write!(f, "public key does not match secret key"),
             Error::Lms(e) => write!(f, "{e}"),
+            Error::LmsKeyExhausted => write!(f, "LMS secret key has no one-time key left"),
             Error::LmsKeyMismatch => write!(f, "LMS public key does not match LMS secret key"),
-            Error::LmsKeygen => write!(f, "failed to generate LMS key"),
             Error::LmsSecretFile(e) => write!(f, "failed to access LMS secret key: {e}"),
-            Error::LmsSign => write!(f, "failed to sign with LMS key; is it exhausted?"),
             Error::MagicMismatch { header, expected } => {
                 write!(
                     f,

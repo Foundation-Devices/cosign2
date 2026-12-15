@@ -13,7 +13,6 @@ clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
 cosign2 = { path = "../cosign2", features = ["lms", "semver"] }
 getrandom = "0.4"
-hbs-lms = { version = "0.2.0-alpha.1", features = ["std"] }
 hex = "0.4"
 humansize = "2.1"
 pem = "3.0"
@@ -24,5 +23,5 @@ serde = { version = "1.0", features = ["derive"] }
 tempfile = "3.10"
 toml = "0.8"
 sha2 = "0.10"
-zerocopy = "0.8"
+zerocopy = { version = "0.8", features = ["alloc"] }
 zeroize = "1"

@@ -131,49 +131,20 @@ pub fn verify_lms(
         return VerificationResult::Invalid;
     }
 
-    let message_hash = MessageHashInput {
-        id: pubkey.id,
-        q: signature.q,
-        d_mesg: D_MESG.into(),
-        c: signature.c,
-        message,
-    };
-    let q_hash = sha.hash(message_hash.as_bytes());
-    let checksum: u16 = (0..N * 2).map(|i| 15 - u16::from(coef(&q_hash, i))).sum();
-    let digits = MessageDigits {
-        q: q_hash,
-        checksum: (checksum << CHECKSUM_SHIFT).into(),
-    };
-
-    let mut ots_public_key = OtsPublicKeyHashInput {
-        id: pubkey.id,
-        q: signature.q,
-        d_pblc: D_PBLC.into(),
-        z: signature.y,
-    };
-    for (i, z) in ots_public_key.z.iter_mut().enumerate() {
-        let mut chain = ChainHashInput {
-            id: pubkey.id,
-            q: signature.q,
-            i: (i as u16).into(),
-            j: 0,
-            tmp: *z,
-        };
-        for j in coef(digits.as_bytes(), i)..15 {
-            chain.j = j;
-            chain.tmp = sha.hash(chain.as_bytes());
-        }
-        *z = chain.tmp;
-    }
-
+    let id = pubkey.id;
+    let digits = message_digits(id, q, signature.c, message, sha);
+    let z = core::array::from_fn(|i| {
+        chain(
+            id,
+            q,
+            i,
+            signature.y[i],
+            coef(digits.as_bytes(), i)..15,
+            sha,
+        )
+    });
     let mut node = (1 << H) + q;
-    let leaf = LeafHashInput {
-        id: pubkey.id,
-        r: node.into(),
-        d_leaf: D_LEAF.into(),
-        ots_public_key: sha.hash(ots_public_key.as_bytes()),
-    };
-    let mut tmp = sha.hash(leaf.as_bytes());
+    let mut tmp = leaf(id, q, &z, sha);
     for sibling in &signature.path {
         let (left, right) = if node % 2 == 1 {
             (*sibling, tmp)
@@ -181,20 +152,165 @@ pub fn verify_lms(
             (tmp, *sibling)
         };
         node /= 2;
-        let interior = InteriorHashInput {
-            id: pubkey.id,
-            r: node.into(),
-            d_intr: D_INTR.into(),
-            left,
-            right,
-        };
-        tmp = sha.hash(interior.as_bytes());
+        tmp = interior(id, node, left, right, sha);
     }
     if tmp == pubkey.root {
         VerificationResult::Valid
     } else {
         VerificationResult::Invalid
     }
+}
+
+/// LMS private key: the identifier and seed its one-time keys derive from (RFC 8554 appendix A),
+/// the index of the next one to use, and the Merkle tree of their public keys.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub struct PrivateKey {
+    q: U32<BigEndian>,
+    id: [u8; 16],
+    seed: [u8; N],
+    // Node `r` at index `r`: the root at 1, the leaves from `2^H` on.
+    tree: [[u8; N]; 2 << H],
+}
+
+impl PrivateKey {
+    /// Turn a zeroed key into the key of `id` and `seed`, which hashes some 35 million times.
+    pub fn generate(&mut self, id: [u8; 16], seed: [u8; N], sha: &impl Sha256) {
+        self.id = id;
+        self.seed = seed;
+        for q in 0..1 << H {
+            let z = core::array::from_fn(|i| chain(id, q, i, self.secret(q, i, sha), 0..15, sha));
+            self.tree[(1 << H) + q as usize] = leaf(id, q, &z, sha);
+        }
+        for r in (1..1 << H).rev() {
+            self.tree[r] = interior(id, r as u32, self.tree[2 * r], self.tree[2 * r + 1], sha);
+        }
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey {
+            lms_type: LMS_SHA256_M32_H15.into(),
+            ots_type: LMOTS_SHA256_N32_W4.into(),
+            id: self.id,
+            root: self.tree[1],
+        }
+    }
+
+    /// Sign `message` with the next one-time key and the random `c` (RFC 8554 algorithms 3 and 5),
+    /// or return `None` once they are all spent. The key must be saved before the signature is
+    /// released, so that no one-time key ever signs twice.
+    pub fn sign(&mut self, message: [u8; 32], c: [u8; N], sha: &impl Sha256) -> Option<Signature> {
+        let q = self.q.get();
+        if q >= 1 << H {
+            return None;
+        }
+        self.q = (q + 1).into();
+        let digits = message_digits(self.id, q, c, message, sha);
+        let y = core::array::from_fn(|i| {
+            let digit = coef(digits.as_bytes(), i);
+            chain(self.id, q, i, self.secret(q, i, sha), 0..digit, sha)
+        });
+        let mut node = (1 << H) + q as usize;
+        let path = core::array::from_fn(|_| {
+            let sibling = self.tree[node ^ 1];
+            node /= 2;
+            sibling
+        });
+        Some(Signature {
+            q: q.into(),
+            ots_type: LMOTS_SHA256_N32_W4.into(),
+            c,
+            y,
+            lms_type: LMS_SHA256_M32_H15.into(),
+            path,
+        })
+    }
+
+    // x_q[i], whose hash input is a chain step's with `j` = 0xff (RFC 8554 appendix A).
+    fn secret(&self, q: u32, i: usize, sha: &impl Sha256) -> [u8; N] {
+        let input = ChainHashInput {
+            id: self.id,
+            q: q.into(),
+            i: (i as u16).into(),
+            j: 0xff,
+            tmp: self.seed,
+        };
+        sha.hash(input.as_bytes())
+    }
+}
+
+/// The digits a one-time signature encodes: the message hash and its checksum.
+fn message_digits(
+    id: [u8; 16],
+    q: u32,
+    c: [u8; N],
+    message: [u8; 32],
+    sha: &impl Sha256,
+) -> MessageDigits {
+    let input = MessageHashInput {
+        id,
+        q: q.into(),
+        d_mesg: D_MESG.into(),
+        c,
+        message,
+    };
+    let q_hash = sha.hash(input.as_bytes());
+    let checksum: u16 = (0..N * 2).map(|i| 15 - u16::from(coef(&q_hash, i))).sum();
+    MessageDigits {
+        q: q_hash,
+        checksum: (checksum << CHECKSUM_SHIFT).into(),
+    }
+}
+
+/// Steps `steps` of hash chain `i` of one-time key `q`, from `tmp`.
+fn chain(
+    id: [u8; 16],
+    q: u32,
+    i: usize,
+    tmp: [u8; N],
+    steps: core::ops::Range<u8>,
+    sha: &impl Sha256,
+) -> [u8; N] {
+    let mut input = ChainHashInput {
+        id,
+        q: q.into(),
+        i: (i as u16).into(),
+        j: 0,
+        tmp,
+    };
+    for j in steps {
+        input.j = j;
+        input.tmp = sha.hash(input.as_bytes());
+    }
+    input.tmp
+}
+
+/// The tree leaf of one-time key `q`, from the ends `z` of its hash chains.
+fn leaf(id: [u8; 16], q: u32, z: &[[u8; N]; P], sha: &impl Sha256) -> [u8; N] {
+    let ots_public_key = OtsPublicKeyHashInput {
+        id,
+        q: q.into(),
+        d_pblc: D_PBLC.into(),
+        z: *z,
+    };
+    let input = LeafHashInput {
+        id,
+        r: ((1 << H) + q).into(),
+        d_leaf: D_LEAF.into(),
+        ots_public_key: sha.hash(ots_public_key.as_bytes()),
+    };
+    sha.hash(input.as_bytes())
+}
+
+fn interior(id: [u8; 16], r: u32, left: [u8; N], right: [u8; N], sha: &impl Sha256) -> [u8; N] {
+    let input = InteriorHashInput {
+        id,
+        r: r.into(),
+        d_intr: D_INTR.into(),
+        left,
+        right,
+    };
+    sha.hash(input.as_bytes())
 }
 
 /// The `i`th base-16 digit of `bytes` (RFC 8554 section 3.1.3, `coef(S, i, 4)`).
@@ -461,6 +577,28 @@ mod tests {
         let mut signature = sig_file.signature1.clone();
         signature.q = U32::new(1 << H);
         assert!(!valid(&signature, &sig_file.pubkey1));
+    }
+
+    #[test]
+    fn signatures_verify_from_first_to_last_one_time_key() {
+        extern crate std;
+        let mut bytes = std::vec![0; size_of::<PrivateKey>()];
+        let key = PrivateKey::mut_from_bytes(&mut bytes).unwrap();
+        key.generate([0x11; 16], [0x22; N], &Sha256);
+        let pubkey = key.public_key();
+        let verify = |key: &mut PrivateKey, q: u32| {
+            let signature = key.sign([q as u8; 32], [0x33; N], &Sha256).unwrap();
+            assert_eq!(signature.q.get(), q);
+            assert_eq!(
+                verify_lms([q as u8; 32], &signature, &pubkey, &Sha256),
+                VerificationResult::Valid
+            );
+        };
+        verify(key, 0);
+        verify(key, 1);
+        key.q = U32::new((1 << H) - 1);
+        verify(key, (1 << H) - 1);
+        assert!(key.sign([0; 32], [0x33; N], &Sha256).is_none());
     }
 
     #[test]
