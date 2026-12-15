@@ -509,30 +509,9 @@ impl Header {
     }
 
     /// Update the trust status according to a list of known trusted signers.
-    ///
-    /// No assumption is done during this check because the header could have been maliciously manually
-    /// modified.
     fn update_trust(&mut self, known_signers: &[[u8; 33]]) -> Result<(), Error> {
-        self.trust = if known_signers.is_empty() {
-            Trust::Disabled
-        } else {
-            match (self.payload.pubkey1, self.payload.pubkey2) {
-                (pubkey1, pubkey2)
-                    if known_signers.contains(&pubkey1)
-                        && known_signers.contains(&pubkey2)
-                        && pubkey1 != pubkey2 =>
-                {
-                    Trust::FullyTrusted
-                }
-                (pubkey1, pubkey2) if known_signers.contains(&pubkey1) && pubkey2 == [0; 33] => {
-                    Trust::PartiallyTrusted
-                }
-                (pubkey1, pubkey2) if pubkey1 == [0; 33] && !known_signers.contains(&pubkey2) => {
-                    Trust::ThirdParty
-                }
-                _ => return Err(Error::BrokenSignatures),
-            }
-        };
+        self.trust = trust(&self.payload.pubkey1, &self.payload.pubkey2, known_signers)
+            .ok_or(Error::BrokenSignatures)?;
         Ok(())
     }
 
@@ -766,6 +745,34 @@ impl Header {
         self.payload.fields.version[..version.len()].copy_from_slice(version.as_bytes());
         Ok(())
     }
+}
+
+/// The trust in the two signature slots of a header or LMS signature file, from their pubkeys, or
+/// `None` if the slots break the signature scheme.
+///
+/// No assumption is done during this check because the slots could have been maliciously manually
+/// modified.
+fn trust<K>(pubkey1: &K, pubkey2: &K, known_signers: &[K]) -> Option<Trust>
+where
+    K: PartialEq + IntoBytes + Immutable,
+{
+    let known = |pubkey| known_signers.contains(pubkey);
+    if known_signers.is_empty() {
+        Some(Trust::Disabled)
+    } else if known(pubkey1) && known(pubkey2) && pubkey1 != pubkey2 {
+        Some(Trust::FullyTrusted)
+    } else if known(pubkey1) && is_zero(pubkey2) {
+        Some(Trust::PartiallyTrusted)
+    } else if is_zero(pubkey1) && !known(pubkey2) {
+        Some(Trust::ThirdParty)
+    } else {
+        None
+    }
+}
+
+// Comparing against a zeroed value stores it in rodata, kilobytes for LMS slots.
+fn is_zero(value: &(impl IntoBytes + Immutable + ?Sized)) -> bool {
+    value.as_bytes().iter().all(|&byte| byte == 0)
 }
 
 /// Who is signing the binary.

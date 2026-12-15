@@ -153,8 +153,8 @@ where
                     )
                     .map_err(Error::Stdout)?;
                     if let Some(data) = read_sig_file(&input)? {
-                        let sig_file = lms::SigFile::parse(&data)?;
-                        sig_file.verify(*header.digest(), &[], &Sha256)?;
+                        let (sig_file, _) =
+                            lms::SigFile::parse(&data, *header.digest(), &[], &Sha256)?;
                         for (label, pubkey) in [
                             ("lms_pub1", sig_file.pubkey1()),
                             ("lms_pub2", sig_file.pubkey2()),
@@ -307,8 +307,8 @@ where
                 let digest = *header.digest();
                 let (mut sig_file, signer) = if second_signature {
                     let data = read_sig_file(&input_path)?.ok_or(Error::SigFileMissing)?;
-                    let sig_file = lms::SigFile::parse(&data)?;
-                    sig_file.verify(digest, &ext_known_pubkeys, &Sha256)?;
+                    let (sig_file, _) =
+                        lms::SigFile::parse(&data, digest, &ext_known_pubkeys, &Sha256)?;
                     (sig_file.clone(), cosign2::Signer::Trusted)
                 } else {
                     // A new header has a new digest, so any older signature file is stale.

@@ -248,6 +248,7 @@ It has no default features:
 
 - `std`: enables `Header::parse_streaming`, which verifies a binary read in chunks.
 - `semver`: requires the header version to be a semantic version.
+- `lms`: enables the `lms` module, for LMS signature files.
 
 The library does no cryptography itself: the caller implements the `Sha256`,
 `Sha256Streaming`, `Secp256k1Sign` and `Secp256k1Verify` traits.
@@ -262,6 +263,8 @@ The library does no cryptography itself: the caller implements the `Sha256`,
   empty. A signer holding that header and the binary hash recomputes its digest with
   `Header::parse_unsigned` and signs `Header::digest`. `Header::insert_signature` adds each
   signature, and `Header::serialize` writes the signed header.
+- `lms::SigFile::parse` verifies an LMS signature file over `Header::digest` against the known
+  LMS signers, and reports its `Trust` the way `Header::parse` does.
 
 ## License
 

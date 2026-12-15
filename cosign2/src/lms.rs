@@ -9,7 +9,7 @@ use zerocopy::{
     FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
 };
 
-use crate::{Sha256, Signer, VerificationResult};
+use crate::{is_zero, Sha256, Signer, Trust, VerificationResult};
 
 /// Extension added to the signed file's name to name its signature file.
 pub const FILE_EXTENSION: &str = "sig";
@@ -225,52 +225,58 @@ impl Default for SigFile {
 impl SigFile {
     pub const SIZE: usize = size_of::<Self>();
 
-    pub fn parse(data: &[u8]) -> Result<&Self, Error> {
+    /// Parse a signature file and verify its signatures over `digest`, the
+    /// [`Header::digest`](crate::Header::digest) of the signed file.
+    ///
+    /// Like [`Header::parse`](crate::Header::parse), it checks the signers against
+    /// `known_signers` and reports their [`Trust`]. If `known_signers` is empty, any signer is
+    /// accepted.
+    pub fn parse<'a>(
+        data: &'a [u8],
+        digest: [u8; 32],
+        known_signers: &[PublicKey],
+        sha: &impl Sha256,
+    ) -> Result<(&'a Self, Trust), Error> {
         let sig_file = Self::ref_from_bytes(data).map_err(|_| Error::InvalidSize)?;
         if sig_file.magic != MAGIC {
             return Err(Error::InvalidMagic);
         }
-        if is_zero(&sig_file.signature1) && is_zero(&sig_file.signature2) {
+        let signed1 = !is_zero(&sig_file.signature1);
+        let signed2 = !is_zero(&sig_file.signature2);
+        if !signed1 && !signed2 {
             return Err(Error::NoSignature);
         }
-        if is_zero(&sig_file.signature1) && !is_zero(&sig_file.pubkey1) {
+        if !signed1 && !is_zero(&sig_file.pubkey1) {
             return Err(Error::InvalidPubkey1);
         }
-        if is_zero(&sig_file.signature2) && !is_zero(&sig_file.pubkey2) {
+        if !signed2 && !is_zero(&sig_file.pubkey2) {
             return Err(Error::InvalidPubkey2);
         }
-        Ok(sig_file)
-    }
 
-    /// Verify the signatures over `digest`, the [`Header::digest`](crate::Header::digest) of the
-    /// signed file. An empty `known_signers` accepts any signer.
-    pub fn verify(
-        &self,
-        digest: [u8; 32],
-        known_signers: &[PublicKey],
-        sha: &impl Sha256,
-    ) -> Result<(), Error> {
-        let trusted = !is_zero(&self.signature1);
-        if trusted {
-            if !known_signers.is_empty() && !known_signers.contains(&self.pubkey1) {
+        let known = |pubkey| known_signers.is_empty() || known_signers.contains(pubkey);
+        let valid = |signature, pubkey| {
+            verify_lms(digest, signature, pubkey, sha) == VerificationResult::Valid
+        };
+        if signed1 {
+            if !known(&sig_file.pubkey1) {
                 return Err(Error::UnknownPubkey1);
             }
-            if verify_lms(digest, &self.signature1, &self.pubkey1, sha) != VerificationResult::Valid
-            {
+            if !valid(&sig_file.signature1, &sig_file.pubkey1) {
                 return Err(Error::InvalidSignature1);
             }
         }
-        if !is_zero(&self.signature2) {
+        if signed2 {
             // A developer signature alone may come from any key, like an ECDSA one.
-            if trusted && !known_signers.is_empty() && !known_signers.contains(&self.pubkey2) {
+            if signed1 && !known(&sig_file.pubkey2) {
                 return Err(Error::UnknownPubkey2);
             }
-            if verify_lms(digest, &self.signature2, &self.pubkey2, sha) != VerificationResult::Valid
-            {
+            if !valid(&sig_file.signature2, &sig_file.pubkey2) {
                 return Err(Error::InvalidSignature2);
             }
         }
-        Ok(())
+        let trust = crate::trust(&sig_file.pubkey1, &sig_file.pubkey2, known_signers)
+            .ok_or(Error::BrokenSignatures)?;
+        Ok((sig_file, trust))
     }
 
     /// Fill the slot `signer` uses with `pubkey` and the signature `sign` makes: a trusted key
@@ -306,11 +312,6 @@ impl SigFile {
     }
 }
 
-// Comparing against a zeroed value stores it in rodata, kilobytes for LMS slots.
-fn is_zero(value: &(impl IntoBytes + Immutable + ?Sized)) -> bool {
-    value.as_bytes().iter().all(|&byte| byte == 0)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     InvalidSize,
@@ -322,6 +323,7 @@ pub enum Error {
     UnknownPubkey2,
     InvalidSignature1,
     InvalidSignature2,
+    BrokenSignatures,
     PubkeyAlreadyUsed,
     SlotsFull,
 }
@@ -338,6 +340,7 @@ impl core::fmt::Display for Error {
             Self::UnknownPubkey2 => write!(f, "unknown LMS pubkey2"),
             Self::InvalidSignature1 => write!(f, "invalid LMS signature1"),
             Self::InvalidSignature2 => write!(f, "invalid LMS signature2"),
+            Self::BrokenSignatures => write!(f, "broken LMS signatures scheme"),
             Self::PubkeyAlreadyUsed => {
                 write!(f, "attempting to sign with the same LMS pubkey twice")
             }
@@ -363,69 +366,78 @@ mod tests {
 
     fn vector() -> ([u8; 32], SigFile) {
         let (digest, sig_file) = VECTOR.split_first_chunk().unwrap();
-        (*digest, SigFile::parse(sig_file).unwrap().clone())
+        (*digest, SigFile::read_from_bytes(sig_file).unwrap())
     }
 
-    fn verify(digest: [u8; 32], sig_file: &SigFile, known: &[PublicKey]) -> Option<Error> {
-        SigFile::parse(sig_file.as_bytes())
-            .unwrap()
-            .verify(digest, known, &Sha256)
-            .err()
+    fn parse(digest: [u8; 32], sig_file: &SigFile, known: &[PublicKey]) -> Result<Trust, Error> {
+        SigFile::parse(sig_file.as_bytes(), digest, known, &Sha256).map(|(_, trust)| trust)
     }
 
     #[test]
-    fn round_trip() {
+    fn parse_rejects_wrong_size_and_magic() {
+        let (digest, _) = vector();
+        let parse = |data: &[u8]| SigFile::parse(data, digest, &[], &Sha256).err();
         let mut buf = *VECTOR.last_chunk::<{ SigFile::SIZE }>().unwrap();
-        assert_eq!(vector().1.as_bytes(), buf);
-        assert_eq!(
-            SigFile::parse(&buf[..SigFile::SIZE - 1]).err(),
-            Some(Error::InvalidSize)
-        );
+        assert_eq!(parse(&buf), None);
+        assert_eq!(parse(&buf[..SigFile::SIZE - 1]), Some(Error::InvalidSize));
         buf[0] ^= 1;
-        assert_eq!(SigFile::parse(&buf).err(), Some(Error::InvalidMagic));
+        assert_eq!(parse(&buf), Some(Error::InvalidMagic));
     }
 
     #[test]
     fn parse_rejects_inconsistent_slots() {
-        let parse = |sig_file: &SigFile| SigFile::parse(sig_file.as_bytes()).err();
-        assert_eq!(parse(&SigFile::default()), Some(Error::NoSignature));
-        let mut sig_file = vector().1;
-        sig_file.signature1 = Signature::new_zeroed();
-        assert_eq!(parse(&sig_file), Some(Error::InvalidPubkey1));
-        let mut sig_file = vector().1;
-        sig_file.signature2 = Signature::new_zeroed();
-        assert_eq!(parse(&sig_file), Some(Error::InvalidPubkey2));
+        let (digest, sig_file) = vector();
+        assert_eq!(
+            parse(digest, &SigFile::default(), &[]),
+            Err(Error::NoSignature)
+        );
+        let mut no_signature1 = sig_file.clone();
+        no_signature1.signature1 = Signature::new_zeroed();
+        assert_eq!(
+            parse(digest, &no_signature1, &[]),
+            Err(Error::InvalidPubkey1)
+        );
+        let mut no_signature2 = sig_file;
+        no_signature2.signature2 = Signature::new_zeroed();
+        assert_eq!(
+            parse(digest, &no_signature2, &[]),
+            Err(Error::InvalidPubkey2)
+        );
     }
 
     #[test]
     fn verification() {
         let (digest, sig_file) = vector();
         let (pubkey1, pubkey2) = (sig_file.pubkey1, sig_file.pubkey2);
-        assert_eq!(verify(digest, &sig_file, &[]), None);
-        assert_eq!(verify(digest, &sig_file, &[pubkey1, pubkey2]), None);
+        assert_eq!(parse(digest, &sig_file, &[]), Ok(Trust::Disabled));
         assert_eq!(
-            verify(digest, &sig_file, &[pubkey2]),
-            Some(Error::UnknownPubkey1)
+            parse(digest, &sig_file, &[pubkey1, pubkey2]),
+            Ok(Trust::FullyTrusted)
         );
         assert_eq!(
-            verify(digest, &sig_file, &[pubkey1]),
-            Some(Error::UnknownPubkey2)
+            parse(digest, &sig_file, &[pubkey2]),
+            Err(Error::UnknownPubkey1)
+        );
+        assert_eq!(
+            parse(digest, &sig_file, &[pubkey1]),
+            Err(Error::UnknownPubkey2)
         );
 
         let mut developer = sig_file.clone();
         developer.pubkey1 = PublicKey::new_zeroed();
         developer.signature1 = Signature::new_zeroed();
-        assert_eq!(verify(digest, &developer, &[pubkey1]), None);
+        assert_eq!(parse(digest, &developer, &[pubkey1]), Ok(Trust::ThirdParty));
+        assert_eq!(
+            parse(digest, &developer, &[pubkey2]),
+            Err(Error::BrokenSignatures)
+        );
 
         let mut swapped = sig_file.clone();
         swapped.pubkey2 = pubkey1;
+        assert_eq!(parse(digest, &swapped, &[]), Err(Error::InvalidSignature2));
         assert_eq!(
-            verify(digest, &swapped, &[]),
-            Some(Error::InvalidSignature2)
-        );
-        assert_eq!(
-            verify([0x42; 32], &sig_file, &[]),
-            Some(Error::InvalidSignature1)
+            parse([0x42; 32], &sig_file, &[]),
+            Err(Error::InvalidSignature1)
         );
     }
 
