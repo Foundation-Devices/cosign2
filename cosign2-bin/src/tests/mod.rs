@@ -1485,11 +1485,11 @@ fn lms_keygen(dir: &Path, name: &str) -> (PathBuf, String) {
     (secret, output.stdout.trim().to_owned())
 }
 
-/// Sign `input` into `output` with ECDSA key `secret` and LMS key `ext`, in the same run.
+/// Sign `input` into `output` with ECDSA key `secret` and LMS key `lms`, in the same run.
 fn sign_lms(
     dir: &Path,
     secret: &[u8],
-    (ext_secret, ext_pubkey): &(PathBuf, String),
+    (lms_secret, lms_pubkey): &(PathBuf, String),
     input: &str,
     output: &str,
     developer: bool,
@@ -1502,12 +1502,6 @@ fn sign_lms(
         "sign",
         "--secret",
         secret_pem.to_str().unwrap(),
-        "--ext-sig-type",
-        "lms",
-        "--ext-secret",
-        ext_secret.to_str().unwrap(),
-        "--ext-pubkey",
-        ext_pubkey,
         "-i",
         input.to_str().unwrap(),
         "-o",
@@ -1522,6 +1516,13 @@ fn sign_lms(
     if developer {
         args.push("--developer");
     }
+    args.extend([
+        "lms",
+        "--secret",
+        lms_secret.to_str().unwrap(),
+        "--pubkey",
+        lms_pubkey,
+    ]);
     test(args)
 }
 
@@ -1598,6 +1599,64 @@ fn lms_signatures_use_successive_one_time_keys() {
     assert_eq!(q("b.sig"), [0, 0, 0, 1]);
 }
 
+/// The config's `[lms]` table signs only when the `lms` subcommand asks for an LMS signature.
+#[test]
+fn sign_with_lms_key_from_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
+    let (nico_secret, nico_pubkey) = lms_keygen(dir.path(), "nico.lms");
+    let secret_pem = dir.path().join("secret.pem");
+    std::fs::write(&secret_pem, input::SECRET_1_PEM).unwrap();
+    let config = dir.path().join("cosign2.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            secret = "{}"
+            magic = "TST1"
+
+            [lms]
+            secret = "{}"
+            "#,
+            secret_pem.display(),
+            nico_secret.display(),
+        ),
+    )
+    .unwrap();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    let sign = |lms_args: &[&str]| {
+        let mut args = vec![
+            "sign",
+            "-c",
+            config.to_str().unwrap(),
+            "-i",
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--header-size",
+            "1024",
+            "--binary-version",
+            "1.2.4",
+        ];
+        args.extend(lms_args);
+        test(args)
+    };
+
+    assert_eq!(sign(&[]).exit_code, ExitCode(0));
+    assert!(!dir.path().join("out.sig").exists());
+
+    assert_eq!(sign(&["lms"]).exit_code, ExitCode(0));
+    assert!(dump(&output)
+        .stdout
+        .contains(&lms_line("lms_pub1", &nico_pubkey)));
+
+    let both = sign(&["lms", "--secret", nico_secret.to_str().unwrap()]);
+    assert_eq!(both.exit_code, ExitCode(1));
+    assert!(both
+        .stderr
+        .contains("LMS secret specified in both config and cli"));
+}
+
 #[test]
 fn dump_rejects_lms_signature_of_another_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -1616,7 +1675,7 @@ fn dump_rejects_lms_signature_of_another_file() {
 }
 
 #[test]
-fn sign_ext_pubkey_mismatch() {
+fn sign_lms_pubkey_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("in"), b"Hello, world!").unwrap();
     let (nico_secret, _) = lms_keygen(dir.path(), "nico.lms");
@@ -1633,7 +1692,7 @@ fn sign_ext_pubkey_mismatch() {
     assert_eq!(output.exit_code, ExitCode(1));
     assert!(output
         .stderr
-        .contains("extended public key does not match extended secret key"));
+        .contains("LMS public key does not match LMS secret key"));
     assert!(!dir.path().join("out.sig").exists());
 }
 

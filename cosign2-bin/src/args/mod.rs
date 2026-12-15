@@ -24,16 +24,24 @@ pub enum Args {
     Sign {
         pubkey: Option<secp256k1::PublicKey>,
         secret: secp256k1::SecretKey,
-        /// LMS secret key file and its expected public key, to also sign `<output>.sig`.
-        ext_secret: Option<(PathBuf, Option<lms::PublicKey>)>,
         input: PathBuf,
         output: Output,
         version: Option<semver::Version>,
         magic: Option<cosign2::Magic>,
         known_pubkeys: Vec<secp256k1::PublicKey>,
-        ext_known_pubkeys: Vec<lms::PublicKey>,
+        ext: Option<ExtSig>,
         developer: bool,
         header_size: usize,
+    },
+}
+
+/// Extended signature, made with the ECDSA one and written to `<output>.sig`.
+#[derive(Debug, Clone)]
+pub enum ExtSig {
+    Lms {
+        secret: PathBuf,
+        pubkey: Option<lms::PublicKey>,
+        known_pubkeys: Vec<lms::PublicKey>,
     },
 }
 
@@ -64,8 +72,6 @@ where
             pubkey,
             secret,
             secret_stdin,
-            ext_pubkey,
-            ext_secret,
             config,
             input,
             in_place,
@@ -74,9 +80,8 @@ where
             developer,
             magic,
             known_pubkey: known_pubkeys,
-            ext_known_pubkey: ext_known_pubkeys,
             header_size,
-            ext_sig_type,
+            ext,
         } => {
             // Load and validate the config.
             let config = config.map(|c| config::Config::load(&c)).transpose()?;
@@ -96,21 +101,7 @@ where
                 .as_ref()
                 .and_then(|config| config.known_pubkeys.clone());
             let config_magic = config.as_ref().and_then(|config| config.magic.clone());
-            let config_ext_pubkey = config.as_ref().and_then(|config| config.ext_pubkey.clone());
-            let config_ext_secret_path = config
-                .as_ref()
-                .and_then(|config| {
-                    config.ext_secret.as_ref().map(|secret| {
-                        if !secret.is_absolute() {
-                            return Err(Error::SecretPathNotAbsoluteInConfig(secret.clone()));
-                        }
-                        Ok(secret.clone())
-                    })
-                })
-                .transpose()?;
-            let config_ext_known_pubkeys = config
-                .as_ref()
-                .and_then(|config| config.ext_known_pubkeys.clone());
+            let config_lms = config.as_ref().and_then(|config| config.lms.clone());
 
             // Reconcile the CLI and config arguments. Error if anything is specified both
             // on the CLI and in the config file.
@@ -135,18 +126,6 @@ where
                 (None, Some(known_pubkeys)) => known_pubkeys,
                 (Some(known_pubkeys), None) => known_pubkeys,
                 (Some(_), Some(_)) => return Err(Error::KnownPubkeysInConfigAndCli),
-            };
-            let ext_pubkey = match (ext_pubkey, config_ext_pubkey) {
-                (Some(_), Some(_)) => return Err(Error::ExtPubkeyInConfigAndCli),
-                (ext_pubkey, config_ext_pubkey) => ext_pubkey.or(config_ext_pubkey),
-            };
-            let ext_secret_path = match (ext_secret, config_ext_secret_path) {
-                (Some(_), Some(_)) => return Err(Error::ExtSecretInConfigAndCli),
-                (ext_secret, config_ext_secret) => ext_secret.or(config_ext_secret),
-            };
-            let ext_known_pubkeys = match (ext_known_pubkeys, config_ext_known_pubkeys) {
-                (Some(_), Some(_)) => return Err(Error::ExtKnownPubkeysInConfigAndCli),
-                (ext_known, config_ext_known) => ext_known.or(config_ext_known).unwrap_or_default(),
             };
             let magic = match (magic, config_magic) {
                 (None, None) => None,
@@ -185,14 +164,45 @@ where
                 .private_key;
             let secret =
                 secp256k1::SecretKey::from_slice(secret).map_err(Error::InvalidSecretKey)?;
-            let ext_secret = match ext_sig_type {
-                cli::ExtSigType::None => None,
-                cli::ExtSigType::Lms => Some((
-                    ext_secret_path.ok_or(Error::ExtSecretMissing)?,
-                    ext_pubkey
-                        .map(|pubkey| parse_lms_pubkey(&pubkey).ok_or(Error::InvalidExtPubkey))
-                        .transpose()?,
-                )),
+            let ext = match ext {
+                None => None,
+                Some(cli::ExtSig::Lms {
+                    pubkey,
+                    secret,
+                    known_pubkey,
+                }) => {
+                    // Reconcile with the config's `[lms]` table, like the ECDSA arguments.
+                    let config = config_lms.unwrap_or_default();
+                    if let Some(secret) = &config.secret {
+                        if !secret.is_absolute() {
+                            return Err(Error::SecretPathNotAbsoluteInConfig(secret.clone()));
+                        }
+                    }
+                    let pubkey = match (pubkey, config.pubkey) {
+                        (Some(_), Some(_)) => return Err(Error::LmsPubkeyInConfigAndCli),
+                        (pubkey, config_pubkey) => pubkey.or(config_pubkey),
+                    };
+                    let secret = match (secret, config.secret) {
+                        (Some(_), Some(_)) => return Err(Error::LmsSecretInConfigAndCli),
+                        (secret, config_secret) => secret.or(config_secret),
+                    };
+                    let known_pubkeys = match (known_pubkey, config.known_pubkeys) {
+                        (Some(_), Some(_)) => return Err(Error::LmsKnownPubkeysInConfigAndCli),
+                        (known, config_known) => known.or(config_known).unwrap_or_default(),
+                    };
+                    Some(ExtSig::Lms {
+                        secret: secret.ok_or(Error::LmsSecretMissing)?,
+                        pubkey: pubkey
+                            .map(|pubkey| parse_lms_pubkey(&pubkey).ok_or(Error::InvalidLmsPubkey))
+                            .transpose()?,
+                        known_pubkeys: known_pubkeys
+                            .into_iter()
+                            .map(|known| {
+                                parse_lms_pubkey(&known).ok_or(Error::InvalidLmsKnownPubkey(known))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    })
+                }
             };
             if in_place && output.is_some() {
                 return Err(Error::InPlaceAndOutputSpecified);
@@ -214,24 +224,16 @@ where
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let ext_known_pubkeys = ext_known_pubkeys
-                .into_iter()
-                .map(|known_pubkey| {
-                    parse_lms_pubkey(&known_pubkey)
-                        .ok_or(Error::InvalidExtKnownPubkey(known_pubkey))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
             Ok(Args::Sign {
                 pubkey,
                 secret,
-                ext_secret,
                 input,
                 output,
                 version: binary_version,
                 magic,
                 developer,
                 known_pubkeys,
-                ext_known_pubkeys,
+                ext,
                 header_size: header_size.into(),
             })
         }
@@ -274,12 +276,12 @@ pub enum Error {
     SecretMissing,
     SecretPathNotAbsoluteInConfig(PathBuf),
     SecretStdinAndPath,
-    ExtKnownPubkeysInConfigAndCli,
-    ExtPubkeyInConfigAndCli,
-    ExtSecretInConfigAndCli,
-    ExtSecretMissing,
-    InvalidExtKnownPubkey(String),
-    InvalidExtPubkey,
+    LmsKnownPubkeysInConfigAndCli,
+    LmsPubkeyInConfigAndCli,
+    LmsSecretInConfigAndCli,
+    LmsSecretMissing,
+    InvalidLmsKnownPubkey(String),
+    InvalidLmsPubkey,
 }
 
 impl From<pem::PemError> for Error {
@@ -346,23 +348,23 @@ impl std::fmt::Display for Error {
             Error::SecretStdinAndPath => {
                 write!(f, "cannot specify both --secret-stdin and --secret")
             }
-            Error::ExtKnownPubkeysInConfigAndCli => {
-                write!(f, "extended known pubkeys specified in both config and cli")
+            Error::LmsKnownPubkeysInConfigAndCli => {
+                write!(f, "LMS known pubkeys specified in both config and cli")
             }
-            Error::ExtPubkeyInConfigAndCli => {
-                write!(f, "extended pubkey specified in both config and cli")
+            Error::LmsPubkeyInConfigAndCli => {
+                write!(f, "LMS pubkey specified in both config and cli")
             }
-            Error::ExtSecretInConfigAndCli => {
-                write!(f, "extended secret specified in both config and cli")
+            Error::LmsSecretInConfigAndCli => {
+                write!(f, "LMS secret specified in both config and cli")
             }
-            Error::ExtSecretMissing => write!(f, "user did not specify an extended secret key"),
-            Error::InvalidExtKnownPubkey(pubkey) => {
+            Error::LmsSecretMissing => write!(f, "user did not specify an LMS secret key"),
+            Error::InvalidLmsKnownPubkey(pubkey) => {
                 write!(
                     f,
-                    r#"user specified invalid extended known public key: "{pubkey}""#
+                    r#"user specified invalid LMS known public key: "{pubkey}""#
                 )
             }
-            Error::InvalidExtPubkey => write!(f, "user specified invalid extended public key"),
+            Error::InvalidLmsPubkey => write!(f, "user specified invalid LMS public key"),
         }
     }
 }

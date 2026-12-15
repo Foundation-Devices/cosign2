@@ -177,13 +177,12 @@ where
         args::Args::Sign {
             pubkey: expected_pubkey,
             secret,
-            ext_secret,
             input: input_path,
             output,
             version,
             magic,
             known_pubkeys,
-            ext_known_pubkeys,
+            ext,
             developer,
             header_size,
         } => {
@@ -200,18 +199,24 @@ where
 
             let known_pubkeys: Vec<_> = known_pubkeys.into_iter().map(|k| k.serialize()).collect();
 
-            let mut lms_key = ext_secret
-                .map(|(path, expected_pubkey)| {
-                    let key = LmsKey::open(&path)?;
-                    if expected_pubkey.is_some_and(|expected| expected != key.contents.pubkey) {
-                        return Err(Error::ExtKeyMismatch);
+            let mut lms = ext
+                .map(|ext| match ext {
+                    args::ExtSig::Lms {
+                        secret,
+                        pubkey: expected_pubkey,
+                        known_pubkeys,
+                    } => {
+                        let key = LmsKey::open(&secret)?;
+                        if expected_pubkey.is_some_and(|expected| expected != key.contents.pubkey) {
+                            return Err(Error::LmsKeyMismatch);
+                        }
+                        if !known_pubkeys.is_empty()
+                            && !known_pubkeys.contains(&key.contents.pubkey)
+                        {
+                            return Err(Error::UnknownSigner);
+                        }
+                        Ok((key, known_pubkeys))
                     }
-                    if !ext_known_pubkeys.is_empty()
-                        && !ext_known_pubkeys.contains(&key.contents.pubkey)
-                    {
-                        return Err(Error::UnknownSigner);
-                    }
-                    Ok(key)
                 })
                 .transpose()?;
 
@@ -303,12 +308,11 @@ where
                 }
             };
 
-            if let Some(lms_key) = &mut lms_key {
+            if let Some((lms_key, known_pubkeys)) = &mut lms {
                 let digest = *header.digest();
                 let (mut sig_file, signer) = if second_signature {
                     let data = read_sig_file(&input_path)?.ok_or(Error::SigFileMissing)?;
-                    let (sig_file, _) =
-                        lms::SigFile::parse(&data, digest, &ext_known_pubkeys, &Sha256)?;
+                    let (sig_file, _) = lms::SigFile::parse(&data, digest, known_pubkeys, &Sha256)?;
                     (sig_file.clone(), cosign2::Signer::Trusted)
                 } else {
                     // A new header has a new digest, so any older signature file is stale.
@@ -463,9 +467,9 @@ impl LmsKey {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(path).map_err(Error::ExtSecretFile)?;
+        let mut file = options.open(path).map_err(Error::LmsSecretFile)?;
         file.write_all(key.as_bytes())
-            .map_err(Error::ExtSecretFile)?;
+            .map_err(Error::LmsSecretFile)?;
         Ok(key.pubkey)
     }
 
@@ -474,11 +478,11 @@ impl LmsKey {
             .read(true)
             .write(true)
             .open(path)
-            .map_err(Error::ExtSecretFile)?;
-        file.lock().map_err(Error::ExtSecretFile)?;
+            .map_err(Error::LmsSecretFile)?;
+        file.lock().map_err(Error::LmsSecretFile)?;
         let mut data = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut data).map_err(Error::ExtSecretFile)?;
-        let key = LmsKeyFile::read_from_bytes(&data).map_err(|_| Error::InvalidExtSecret)?;
+        file.read_to_end(&mut data).map_err(Error::LmsSecretFile)?;
+        let key = LmsKeyFile::read_from_bytes(&data).map_err(|_| Error::InvalidLmsSecret)?;
         Ok(Self {
             file,
             contents: Zeroizing::new(key),
@@ -490,7 +494,7 @@ impl LmsKey {
     fn sign(&mut self, msg: [u8; 32]) -> Result<lms::Signature, Error> {
         let mut signing_key =
             hbs_lms::SigningKey::<Sha256_256>::from_bytes(&self.contents.private_key)
-                .map_err(|_| Error::InvalidExtSecret)?;
+                .map_err(|_| Error::InvalidLmsSecret)?;
         let signature = signing_key
             .try_sign_with_aux(&msg, Some(&mut &mut self.contents.aux[..]))
             .map_err(|_| Error::LmsSign)?;
@@ -504,7 +508,7 @@ impl LmsKey {
             ))
             .and_then(|_| self.file.write_all(&self.contents.private_key))
             .and_then(|()| self.file.sync_data())
-            .map_err(Error::ExtSecretFile)?;
+            .map_err(Error::LmsSecretFile)?;
 
         let signature = HssSignature::ref_from_bytes(signature.as_ref())
             .ok()
@@ -513,7 +517,7 @@ impl LmsKey {
         if lms::verify_lms(msg, &signature.signature, &self.contents.pubkey, &Sha256)
             != VerificationResult::Valid
         {
-            return Err(Error::ExtKeyMismatch);
+            return Err(Error::LmsKeyMismatch);
         }
         Ok(signature.signature.clone())
     }
@@ -662,12 +666,12 @@ enum Error {
     Args(args::Error),
     Cosign2(cosign2::Error),
     CreateTempFile(std::io::Error),
-    ExtKeyMismatch,
-    ExtSecretFile(std::io::Error),
-    InvalidExtSecret,
+    InvalidLmsSecret,
     KeyMismatch,
     Lms(lms::Error),
+    LmsKeyMismatch,
     LmsKeygen,
+    LmsSecretFile(std::io::Error),
     LmsSign,
     MagicMismatch {
         header: cosign2::Magic,
@@ -719,14 +723,12 @@ impl std::fmt::Display for Error {
             Error::Args(e) => write!(f, "{e}"),
             Error::Cosign2(e) => write!(f, "{e}"),
             Error::CreateTempFile(e) => write!(f, "failed to create temporary file: {e}"),
-            Error::ExtKeyMismatch => {
-                write!(f, "extended public key does not match extended secret key")
-            }
-            Error::ExtSecretFile(e) => write!(f, "failed to access extended secret key: {e}"),
-            Error::InvalidExtSecret => write!(f, "invalid extended secret key file"),
+            Error::InvalidLmsSecret => write!(f, "invalid LMS secret key file"),
             Error::KeyMismatch => write!(f, "public key does not match secret key"),
             Error::Lms(e) => write!(f, "{e}"),
+            Error::LmsKeyMismatch => write!(f, "LMS public key does not match LMS secret key"),
             Error::LmsKeygen => write!(f, "failed to generate LMS key"),
+            Error::LmsSecretFile(e) => write!(f, "failed to access LMS secret key: {e}"),
             Error::LmsSign => write!(f, "failed to sign with LMS key; is it exhausted?"),
             Error::MagicMismatch { header, expected } => {
                 write!(
