@@ -274,6 +274,10 @@ The library does no cryptography itself: the caller implements the `Sha256`,
   signature, and `Header::serialize` writes the signed header.
 - `lms::SigFile::parse` verifies an LMS signature file over `Header::digest` against the known
   LMS signers, and reports its `Trust` the way `Header::parse` does.
+- `lms::PrivateKey` is a whole LMS key, generated in one long call. A signer that can't block, or
+  that doesn't store its seed, uses `lms::Tree` instead: `Tree::generate_node` computes one node
+  per call, and `Tree::sign` takes the seed and the index of the one-time key to use. An index
+  must never sign twice, and with `Tree` the caller is the one that ensures it.
 
 ## License
 

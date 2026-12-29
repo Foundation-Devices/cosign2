@@ -161,58 +161,93 @@ pub fn verify_lms(
     }
 }
 
-/// LMS private key: the identifier and seed its one-time keys derive from (RFC 8554 appendix A),
-/// the index of the next one to use, and the Merkle tree of their public keys.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub struct PrivateKey {
-    q: U32<BigEndian>,
-    id: [u8; 16],
-    seed: [u8; N],
-    // Node `r` at index `r`: the root at 1, the leaves from `2^H` on.
-    tree: [[u8; N]; 2 << H],
+impl Signature {
+    /// The index of the one-time key that made this signature.
+    pub fn index(&self) -> u32 {
+        self.q.get()
+    }
 }
 
-impl PrivateKey {
-    /// Turn a zeroed key into the key of `id` and `seed`, which hashes some 35 million times.
-    pub fn generate(&mut self, id: [u8; 16], seed: [u8; N], sha: &impl Sha256) {
-        self.id = id;
-        self.seed = seed;
-        for q in 0..1 << H {
-            let z = core::array::from_fn(|i| chain(id, q, i, self.secret(q, i, sha), 0..15, sha));
-            self.tree[(1 << H) + q as usize] = leaf(id, q, &z, sha);
-        }
-        for r in (1..1 << H).rev() {
-            self.tree[r] = interior(id, r as u32, self.tree[2 * r], self.tree[2 * r + 1], sha);
-        }
+/// The Merkle tree of an LMS key's one-time public keys. It holds nothing secret, so a signer can
+/// store it as is and derive the seed again at each use.
+///
+/// It is 2 MiB: borrow a stored one with `ref_from_bytes` rather than copying it to the stack.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub struct Tree {
+    // Node `r` at index `r`: the root at 1, the leaves from `LEAVES` on. Index 0 is unused.
+    nodes: [[u8; N]; 2 << H],
+}
+
+impl Tree {
+    /// The number of leaves, one for each one-time key.
+    pub const LEAVES: u32 = 1 << H;
+    /// The end of the node numbers, which start at 1.
+    pub const NODES: u32 = 2 << H;
+
+    /// Compute node `r` of the key of `id` and `seed`, so that a caller can spread the generation
+    /// over many short calls. A leaf takes about a thousand hashes, an interior node only one.
+    ///
+    /// Call it once for each `r` from `NODES - 1` down to 1, with the same `id` and `seed`. The
+    /// tree is unfinished until node 1, the root, is computed. Any other order gives a wrong tree
+    /// that still has a root, whose signatures don't verify.
+    ///
+    /// # Panics
+    ///
+    /// If `r` is 0 or is not below `NODES`.
+    pub fn generate_node(&mut self, r: u32, id: [u8; 16], seed: &[u8; N], sha: &impl Sha256) {
+        assert!((1..Self::NODES).contains(&r), "no such LMS tree node");
+        // Without a root, the tree counts as unfinished, even if it held another key before.
+        self.nodes[1] = [0; N];
+        self.nodes[r as usize] = if r >= Self::LEAVES {
+            let q = r - Self::LEAVES;
+            let z =
+                core::array::from_fn(|i| chain(id, q, i, secret(id, seed, q, i, sha), 0..15, sha));
+            leaf(id, q, &z, sha)
+        } else {
+            let left = self.nodes[2 * r as usize];
+            let right = self.nodes[2 * r as usize + 1];
+            interior(id, r, left, right, sha)
+        };
     }
 
-    pub fn public_key(&self) -> PublicKey {
-        PublicKey {
-            lms_type: LMS_SHA256_M32_H15.into(),
-            ots_type: LMOTS_SHA256_N32_W4.into(),
-            id: self.id,
-            root: self.tree[1],
-        }
+    /// The public key of the key `id` this tree was generated for, or `None` if the tree is
+    /// unfinished.
+    pub fn public_key(&self, id: [u8; 16]) -> Option<PublicKey> {
+        self.is_finished().then(|| public_key(id, self.nodes[1]))
     }
 
-    /// Sign `message` with the next one-time key and the random `c` (RFC 8554 algorithms 3 and 5),
-    /// or return `None` once they are all spent. The key must be saved before the signature is
-    /// released, so that no one-time key ever signs twice.
-    pub fn sign(&mut self, message: [u8; 32], c: [u8; N], sha: &impl Sha256) -> Option<Signature> {
-        let q = self.q.get();
-        if q >= 1 << H {
+    /// Sign `message` with one-time key `q` and the random `c` (RFC 8554 algorithms 3 and 5), or
+    /// return `None` if the tree is unfinished or `q` is not below `LEAVES`.
+    ///
+    /// `id` and `seed` must be those the tree was generated for, otherwise the signature doesn't
+    /// verify.
+    ///
+    /// # Security
+    ///
+    /// The caller must never use the same `q` twice for a given `id` and `seed`: two messages
+    /// signed with one one-time key let anyone forge signatures. The next `q` must be saved before
+    /// the signature is released, and must never go back, for example when a backup is restored.
+    pub fn sign(
+        &self,
+        q: u32,
+        id: [u8; 16],
+        seed: &[u8; N],
+        message: [u8; 32],
+        c: [u8; N],
+        sha: &impl Sha256,
+    ) -> Option<Signature> {
+        if q >= Self::LEAVES || !self.is_finished() {
             return None;
         }
-        self.q = (q + 1).into();
-        let digits = message_digits(self.id, q, c, message, sha);
+        let digits = message_digits(id, q, c, message, sha);
         let y = core::array::from_fn(|i| {
             let digit = coef(digits.as_bytes(), i);
-            chain(self.id, q, i, self.secret(q, i, sha), 0..digit, sha)
+            chain(id, q, i, secret(id, seed, q, i, sha), 0..digit, sha)
         });
-        let mut node = (1 << H) + q as usize;
+        let mut node = (Self::LEAVES + q) as usize;
         let path = core::array::from_fn(|_| {
-            let sibling = self.tree[node ^ 1];
+            let sibling = self.nodes[node ^ 1];
             node /= 2;
             sibling
         });
@@ -226,17 +261,70 @@ impl PrivateKey {
         })
     }
 
-    // x_q[i], whose hash input is a chain step's with `j` = 0xff (RFC 8554 appendix A).
-    fn secret(&self, q: u32, i: usize, sha: &impl Sha256) -> [u8; N] {
-        let input = ChainHashInput {
-            id: self.id,
-            q: q.into(),
-            i: (i as u16).into(),
-            j: 0xff,
-            tmp: self.seed,
-        };
-        sha.hash(input.as_bytes())
+    fn is_finished(&self) -> bool {
+        self.nodes[1] != [0; N]
     }
+}
+
+/// LMS private key: the identifier and seed its one-time keys derive from (RFC 8554 appendix A),
+/// the index of the next one to use, and the Merkle tree of their public keys.
+///
+/// A signer that keeps these parts separately uses [`Tree`] alone.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub struct PrivateKey {
+    q: U32<BigEndian>,
+    id: [u8; 16],
+    seed: [u8; N],
+    tree: Tree,
+}
+
+impl PrivateKey {
+    /// Turn a zeroed key into the key of `id` and `seed`, which hashes some 35 million times.
+    /// [`Tree::generate_node`] does the same work in short calls.
+    pub fn generate(&mut self, id: [u8; 16], seed: [u8; N], sha: &impl Sha256) {
+        self.id = id;
+        self.seed = seed;
+        for r in (1..Tree::NODES).rev() {
+            self.tree.generate_node(r, id, &self.seed, sha);
+        }
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        public_key(self.id, self.tree.nodes[1])
+    }
+
+    /// Sign `message` with the next one-time key and the random `c` (RFC 8554 algorithms 3 and 5),
+    /// or return `None` once they are all spent or if the key was never generated. The key must be
+    /// saved before the signature is released, so that no one-time key ever signs twice.
+    pub fn sign(&mut self, message: [u8; 32], c: [u8; N], sha: &impl Sha256) -> Option<Signature> {
+        let q = self.q.get();
+        let signature = self.tree.sign(q, self.id, &self.seed, message, c, sha)?;
+        self.q = (q + 1).into();
+        Some(signature)
+    }
+}
+
+fn public_key(id: [u8; 16], root: [u8; N]) -> PublicKey {
+    PublicKey {
+        lms_type: LMS_SHA256_M32_H15.into(),
+        ots_type: LMOTS_SHA256_N32_W4.into(),
+        id,
+        root,
+    }
+}
+
+/// The start of hash chain `i` of one-time key `q`, `x_q[i]`, whose hash input is a chain
+/// step's with `j` = 0xff (RFC 8554 appendix A).
+fn secret(id: [u8; 16], seed: &[u8; N], q: u32, i: usize, sha: &impl Sha256) -> [u8; N] {
+    let input = ChainHashInput {
+        id,
+        q: q.into(),
+        i: (i as u16).into(),
+        j: 0xff,
+        tmp: *seed,
+    };
+    sha.hash(input.as_bytes())
 }
 
 /// The digits a one-time signature encodes: the message hash and its checksum.
@@ -599,6 +687,37 @@ mod tests {
         key.q = U32::new((1 << H) - 1);
         verify(key, (1 << H) - 1);
         assert!(key.sign([0; 32], [0x33; N], &Sha256).is_none());
+
+        // The tree alone signs like the key, once it is finished.
+        let (id, seed) = ([0x11; 16], [0x22; N]);
+        let mut bytes = key.tree.as_bytes().to_vec();
+        let tree = Tree::mut_from_bytes(&mut bytes).unwrap();
+        let sign = |tree: &Tree, q| tree.sign(q, id, &seed, [0x44; 32], [0x33; N], &Sha256);
+        key.q = U32::new(1234);
+        let signature = key.sign([0x44; 32], [0x33; N], &Sha256);
+        assert_eq!(signature.as_ref().unwrap().index(), 1234);
+        assert_eq!(sign(tree, 1234), signature);
+        assert_eq!(tree.public_key(id), Some(pubkey));
+        assert_eq!(sign(tree, Tree::LEAVES), None);
+
+        // Computing any other node again makes it unfinished until the root is computed.
+        for r in [Tree::NODES - 1, 2] {
+            tree.generate_node(r, id, &seed, &Sha256);
+            assert_eq!(tree.public_key(id), None);
+            assert_eq!(sign(tree, 1234), None);
+        }
+        tree.generate_node(1, id, &seed, &Sha256);
+        assert!(tree.as_bytes() == key.tree.as_bytes());
+    }
+
+    #[test]
+    fn ungenerated_key_does_not_sign() {
+        extern crate std;
+        let mut bytes = std::vec![0; size_of::<PrivateKey>()];
+        let key = PrivateKey::mut_from_bytes(&mut bytes).unwrap();
+        assert!(key.sign([0; 32], [0x33; N], &Sha256).is_none());
+        assert_eq!(key.q.get(), 0);
+        assert_eq!(key.tree.public_key([0; 16]), None);
     }
 
     #[test]
