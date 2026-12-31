@@ -5,6 +5,7 @@ use {
 };
 
 mod input;
+mod mldsa;
 
 /// --version goes to stdout and succeeds.
 #[test]

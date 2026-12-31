@@ -25,7 +25,34 @@ pub enum Args {
         known_pubkeys: Vec<secp256k1::PublicKey>,
         developer: bool,
         header_size: usize,
+        mldsa: Option<Mldsa>,
     },
+    /// Generate an ML-DSA-87 key pair.
+    MldsaKeygen { secret: PathBuf, pubkey: PathBuf },
+    /// Verify a signed file and its ML-DSA-87 signature file.
+    Verify {
+        input: PathBuf,
+        known_pubkeys: Vec<secp256k1::PublicKey>,
+        known_mldsa_pubkeys: Vec<PathBuf>,
+        signers: Signers,
+        magic: Option<cosign2::Magic>,
+        header_size: usize,
+    },
+}
+
+/// The ML-DSA-87 key to sign with, and those of the known signers.
+#[derive(Debug, Clone)]
+pub struct Mldsa {
+    pub secret: PathBuf,
+    pub known_pubkeys: Vec<PathBuf>,
+}
+
+/// The signers a file must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signers {
+    One,
+    Two,
+    Developer,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +90,7 @@ where
             magic,
             known_pubkey: known_pubkeys,
             header_size,
+            ext,
         } => {
             // Load and validate the config.
             let config = config.map(|c| config::Config::load(&c)).transpose()?;
@@ -153,17 +181,7 @@ where
                 Output::File(output.unwrap())
             };
             let magic = magic.map(parse_magic).transpose()?;
-            let known_pubkeys = known_pubkeys
-                .into_iter()
-                .map(|known_pubkey| {
-                    hex::decode(&known_pubkey)
-                        .map_err(|_| Error::InvalidKnownPubkeyHex(known_pubkey.clone()))
-                        .and_then(|p| {
-                            secp256k1::PublicKey::from_slice(&p)
-                                .map_err(|_| Error::InvalidKnownPubkey(known_pubkey.clone()))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let known_pubkeys = parse_known_pubkeys(known_pubkeys)?;
             Ok(Args::Sign {
                 pubkey,
                 secret,
@@ -174,9 +192,53 @@ where
                 developer,
                 known_pubkeys,
                 header_size: header_size.into(),
+                mldsa: ext.map(
+                    |cli::ExtSig::Mldsa {
+                         secret,
+                         known_pubkey,
+                     }| Mldsa {
+                        secret,
+                        known_pubkeys: known_pubkey,
+                    },
+                ),
             })
         }
+        cli::Command::MldsaKeygen { secret, pubkey } => Ok(Args::MldsaKeygen { secret, pubkey }),
+        cli::Command::Verify {
+            input,
+            known_pubkey,
+            known_mldsa_pubkey,
+            signers,
+            developer,
+            magic,
+            header_size,
+        } => Ok(Args::Verify {
+            input,
+            known_pubkeys: parse_known_pubkeys(known_pubkey)?,
+            known_mldsa_pubkeys: known_mldsa_pubkey,
+            signers: match signers {
+                _ if developer => Signers::Developer,
+                1 => Signers::One,
+                _ => Signers::Two,
+            },
+            magic: magic.map(parse_magic).transpose()?,
+            header_size: header_size.into(),
+        }),
     }
+}
+
+fn parse_known_pubkeys(known_pubkeys: Vec<String>) -> Result<Vec<secp256k1::PublicKey>, Error> {
+    known_pubkeys
+        .into_iter()
+        .map(|known_pubkey| {
+            hex::decode(&known_pubkey)
+                .map_err(|_| Error::InvalidKnownPubkeyHex(known_pubkey.clone()))
+                .and_then(|p| {
+                    secp256k1::PublicKey::from_slice(&p)
+                        .map_err(|_| Error::InvalidKnownPubkey(known_pubkey.clone()))
+                })
+        })
+        .collect()
 }
 
 /// Parse a magic given as 4 ASCII characters or 8 hex digits.
