@@ -8,6 +8,9 @@ use core::str::FromStr;
 
 use chrono::Datelike;
 
+#[cfg(feature = "mldsa")]
+pub mod mldsa;
+
 #[cfg(test)]
 mod tests;
 

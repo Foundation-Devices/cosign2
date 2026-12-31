@@ -42,9 +42,11 @@ The following commands are supported:
 Usage: cosign2 <COMMAND>
 
 Commands:
-  dump  Dump the header contents to stdout
-  sign  Sign a binary file
-  help  Print this message or the help of the given subcommand(s)
+  dump          Dump the header contents to stdout
+  sign          Sign a binary file
+  mldsa-keygen  Generate an ML-DSA-87 key pair
+  verify        Verify the ECDSA and ML-DSA-87 signatures of a file and its `.sig` file
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -70,7 +72,11 @@ The sign command is used to sign the binary:
 ```
 Sign a binary file
 
-Usage: cosign2 sign [OPTIONS] --input <INPUT>
+Usage: cosign2 sign [OPTIONS] --input <INPUT> [COMMAND]
+
+Commands:
+  mldsa  Also sign with an ML-DSA-87 key, into `<file>.sig`
+  help   Print this message or the help of the given subcommand(s)
 
 Options:
       --pubkey <PUBKEY>
@@ -95,6 +101,58 @@ Options:
           Header magic, as 4 ASCII characters or 8 hex digits
       --known-pubkey <KNOWN_PUBKEY>
           Known public keys to accept signatures from, separated by commas
+      --header-size <HEADER_SIZE>
+          Size of the header in bytes [default: 2048]
+  -h, --help
+          Print help
+```
+
+`sign mldsa` signs with an ML-DSA-87 key in the same run, see [ML-DSA-87](#ml-dsa-87):
+
+```
+Also sign with an ML-DSA-87 key, into `<file>.sig`
+
+Usage: cosign2 sign --input <INPUT> mldsa [OPTIONS] --secret <SECRET>
+
+Options:
+      --secret <SECRET>              Path to the PEM-encoded ML-DSA-87 secret key
+      --known-pubkey <KNOWN_PUBKEY>  Paths to the PEM-encoded ML-DSA-87 public keys of the known signers, in the order of their ECDSA keys, separated by commas. Required to add a second signature
+  -h, --help                         Print help
+```
+
+The mldsa-keygen command generates an ML-DSA-87 key pair, into two files that must not exist yet:
+
+```
+Generate an ML-DSA-87 key pair
+
+Usage: cosign2 mldsa-keygen --secret <SECRET> --pubkey <PUBKEY>
+
+Options:
+      --secret <SECRET>  Path to write the PEM-encoded secret key
+      --pubkey <PUBKEY>  Path to write the PEM-encoded public key
+  -h, --help             Print help
+```
+
+The verify command checks a file signed with both algorithms:
+
+```
+Verify the ECDSA and ML-DSA-87 signatures of a file and its `.sig` file
+
+Usage: cosign2 verify [OPTIONS] --input <INPUT> --known-pubkey <KNOWN_PUBKEY> --known-mldsa-pubkey <KNOWN_MLDSA_PUBKEY>
+
+Options:
+  -i, --input <INPUT>
+          The signed file. Its ML-DSA-87 signatures are read from `<INPUT>.sig`
+      --known-pubkey <KNOWN_PUBKEY>
+          Known ECDSA public keys in hex, separated by commas
+      --known-mldsa-pubkey <KNOWN_MLDSA_PUBKEY>
+          Paths to the PEM-encoded ML-DSA-87 public keys of the same signers, in the same order, separated by commas
+      --signers <SIGNERS>
+          The number of signers the file must have [default: 2]
+      --developer
+          The file must be signed by a single developer, whose keys are the known ones
+      --magic <MAGIC>
+          Header magic, as 4 ASCII characters or 8 hex digits [default: the first 4 bytes of the file]
       --header-size <HEADER_SIZE>
           Size of the header in bytes [default: 2048]
   -h, --help
@@ -129,6 +187,49 @@ fields and the binary hash.
 
 The known public keys are the verifier's list of release signers, given with `--known-pubkey`
 or `known_pubkeys`.
+
+## ML-DSA-87
+
+`sign mldsa` adds a post-quantum signature to each ECDSA signature. Both sign the same digest. The
+signed file is the same as without `mldsa`, and the ML-DSA-87 signatures go to a second file next
+to it, `<file>.sig`. It is always 9,258 bytes:
+
+| Field | Bytes |
+| --- | --- |
+| `ML87` | 4 |
+| Signature of the signer in slot 1 of the header | 4,627 |
+| Signature of the signer in slot 2 of the header | 4,627 |
+
+A slot is zero when the same slot of the header is empty. The signatures are pure ML-DSA-87
+(FIPS 204) with an empty context.
+
+The `.sig` file holds no public keys. A verifier has two lists of known signers, one of ECDSA keys
+and one of ML-DSA-87 keys, in the same order: the ECDSA key in the header gives the index of the
+ML-DSA-87 key. That is why `verify`, and `sign mldsa` for a second signature, need both lists.
+`dump` only shows which slots are filled.
+
+Secret keys are PKCS #8 PEM files that hold only the seed, and public keys are SPKI PEM files
+(RFC 9881). OpenSSL 3.5 and later reads both.
+
+```bash
+cosign2 mldsa-keygen --secret alice.pem --pubkey alice.pub
+
+# First signer
+cosign2 sign --secret alice-ec.pem -i unsigned.img -o one.img \
+    --magic ABC1 --binary-version 0.0.121 \
+    mldsa --secret alice.pem
+
+# Second signer, from one.img and one.img.sig
+cosign2 sign --secret bob-ec.pem -i one.img -o signed.img \
+    --known-pubkey "$ALICE_EC,$BOB_EC" \
+    mldsa --secret bob.pem --known-pubkey alice.pub,bob.pub
+
+cosign2 verify -i signed.img \
+    --known-pubkey "$ALICE_EC,$BOB_EC" --known-mldsa-pubkey alice.pub,bob.pub
+```
+
+`verify` requires two signers by default. `--signers 1` requires exactly one, and `--developer`
+requires a developer signature made with the given pair of keys.
 
 ## Configuration File
 
@@ -226,9 +327,10 @@ It has no default features:
 
 - `std`: enables `Header::parse_streaming`, which verifies a binary read in chunks.
 - `semver`: requires the header version to be a semantic version.
+- `mldsa`: enables the `mldsa` module, for ML-DSA-87 signature files.
 
 The library does no cryptography itself: the caller implements the `Sha256`,
-`Sha256Streaming`, `Secp256k1Sign` and `Secp256k1Verify` traits.
+`Sha256Streaming`, `Secp256k1Sign`, `Secp256k1Verify` and `mldsa::Mldsa87Verify` traits.
 
 - `Magic` is the 4-byte value a header starts with. The caller chooses the magic a header is
   built with, and the parse functions take the magics they accept: data that starts with any
@@ -240,6 +342,12 @@ The library does no cryptography itself: the caller implements the `Sha256`,
   empty. A signer holding that header and the binary hash recomputes its digest with
   `Header::parse_unsigned` and signs `Header::digest`. `Header::insert_signature` adds each
   signature, and `Header::serialize` writes the signed header.
+- `mldsa::SigFile::parse` checks the layout of a `.sig` file, and `SigFile::verify` verifies it
+  against a header from `Header::parse`. The verifier is given the index of each signer, not a
+  public key. The caller still has to require the number of signers it expects, from
+  `Header::trust`.
+- `mldsa::SigFile::insert_signature` puts a signature over `Header::digest` in the slot of the
+  signer's ECDSA key.
 
 ## License
 

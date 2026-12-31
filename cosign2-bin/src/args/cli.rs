@@ -60,10 +60,61 @@ pub enum Command {
         #[clap(long)]
         magic: Option<String>,
         /// Known public keys to accept signatures from, separated by commas.
-        #[clap(long)]
+        #[clap(long, value_delimiter = ',')]
         known_pubkey: Option<Vec<String>>,
         /// Size of the header in bytes.
         #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
         header_size: u16,
+        #[command(subcommand)]
+        ext: Option<ExtSig>,
+    },
+    /// Generate an ML-DSA-87 key pair.
+    MldsaKeygen {
+        /// Path to write the PEM-encoded secret key.
+        #[clap(long)]
+        secret: PathBuf,
+        /// Path to write the PEM-encoded public key.
+        #[clap(long)]
+        pubkey: PathBuf,
+    },
+    /// Verify the ECDSA and ML-DSA-87 signatures of a file and its `.sig` file.
+    Verify {
+        /// The signed file. Its ML-DSA-87 signatures are read from `<INPUT>.sig`.
+        #[clap(short, long)]
+        input: PathBuf,
+        /// Known ECDSA public keys in hex, separated by commas.
+        #[clap(long, required = true, value_delimiter = ',')]
+        known_pubkey: Vec<String>,
+        /// Paths to the PEM-encoded ML-DSA-87 public keys of the same signers, in the same order,
+        /// separated by commas.
+        #[clap(long, required = true, value_delimiter = ',')]
+        known_mldsa_pubkey: Vec<PathBuf>,
+        /// The number of signers the file must have.
+        #[clap(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+        signers: u8,
+        /// The file must be signed by a single developer, whose keys are the known ones.
+        #[clap(long, conflicts_with = "signers")]
+        developer: bool,
+        /// Header magic, as 4 ASCII characters or 8 hex digits [default: the
+        /// first 4 bytes of the file]
+        #[clap(long)]
+        magic: Option<String>,
+        /// Size of the header in bytes.
+        #[clap(long, default_value_t = Header::DEFAULT_SIZE as u16, value_parser = clap::value_parser!(u16).range(Header::MIN_SIZE as i64..=Header::MAX_SIZE as i64))]
+        header_size: u16,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum ExtSig {
+    /// Also sign with an ML-DSA-87 key, into `<file>.sig`.
+    Mldsa {
+        /// Path to the PEM-encoded ML-DSA-87 secret key.
+        #[clap(long)]
+        secret: PathBuf,
+        /// Paths to the PEM-encoded ML-DSA-87 public keys of the known signers, in the order of
+        /// their ECDSA keys, separated by commas. Required to add a second signature.
+        #[clap(long, value_delimiter = ',')]
+        known_pubkey: Vec<PathBuf>,
     },
 }

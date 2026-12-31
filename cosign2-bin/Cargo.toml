@@ -11,10 +11,13 @@ path = "src/main.rs"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
-cosign2 = { path = "../cosign2", features = ["semver"] }
+cosign2 = { path = "../cosign2", features = ["semver", "mldsa"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
 humansize = "2.1"
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
 pem = "3.0"
+pkcs8 = { version = "0.11", features = ["pem"] }
 sec1 = "0.7"
 secp256k1 = "0.29"
 semver = "1.0"
@@ -22,4 +25,5 @@ serde = { version = "1.0", features = ["derive"] }
 tempfile = "3.10"
 toml = "0.8"
 sha2 = "0.10"
+zerocopy = "0.8"
 zeroize = "1"
